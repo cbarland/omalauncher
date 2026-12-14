@@ -43,7 +43,6 @@ class ManagedFilesTest {
         File(base, "a.conf").writeText("mine")
         files.sync(listOf(seeded("a.conf", "v2")))
         assertEquals("mine", read("a.conf"))
-        // Still the user's on later updates, too.
         files.sync(listOf(seeded("a.conf", "v3")))
         assertEquals("mine", read("a.conf"))
     }
@@ -95,18 +94,9 @@ class ManagedFilesTest {
         files.sync(listOf(seeded("a.conf", "v1"), seeded("b.conf", "x")))
         val broken = Managed(File(base, "a.conf"), Policy.Seeded) { error("asset missing") }
         files.sync(listOf(broken))
-        // b.conf dropped out in the same sync, but it failed: nothing is deleted this time.
         assertEquals("x", read("b.conf"))
         files.sync(listOf(seeded("a.conf", "v2")))
         assertEquals("v2", read("a.conf"))
         assertFalse(File(base, "b.conf").exists())
-    }
-
-    @Test fun adoptsFilesOlderBuildsMarkedAsTheirs() {
-        File(base, "foot.ini").writeText("# omalauncher managed\nold")
-        File(base, "mine.ini").writeText("# written by hand")
-        files.sync(listOf(seeded("foot.ini", "new"), seeded("mine.ini", "new")))
-        assertEquals("new", read("foot.ini"))
-        assertEquals("# written by hand", read("mine.ini"))
     }
 }

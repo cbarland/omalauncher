@@ -2,11 +2,11 @@ package dev.omalauncher.linux
 
 import java.io.File
 import java.io.IOException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
 
-/** One row in a folder listing. [path] is the guest path of the entry itself (links not followed). */
 data class GuestEntry(
     val name: String,
     val path: String,
@@ -14,21 +14,18 @@ data class GuestEntry(
     val isLink: Boolean,
     val size: Long,
     val modified: Long,
-    /** Entries in the folder; null for files and unreadable folders. */
     val children: Int?,
 )
 
 /**
- * The guest filesystem seen from Android. Guest symlinks are absolute guest paths
- * (/bin -> usr/bin, /etc/localtime -> /usr/share/zoneinfo/...), so they're resolved
- * here against the rootfs rather than by the host, which would escape it. Changes
- * never follow links: deleting a link removes the link, not what it points to.
+ * Guest symlinks are absolute guest paths (/bin -> usr/bin, /etc/localtime -> /usr/share/zoneinfo/...), so they're
+ * resolved here against the rootfs rather than by the host, which would escape it. Changes never follow links:
+ * deleting a link removes the link, not what it points to.
  */
 class GuestFs(
-    /** The Android file for an absolute guest path, following proot's binds (see [Proot.hostFile]). */
     private val hostOf: (String) -> File,
+    private val inside: (File) -> Boolean = { true },
 ) {
-    /** Collapses ".", ".." and duplicate slashes; always absolute. */
     fun normalize(path: String): String {
         val out = ArrayDeque<String>()
         for (part in path.split('/')) {
@@ -48,10 +45,6 @@ class GuestFs(
         name: String,
     ) = normalize("$dir/$name")
 
-    /**
-     * The guest path with every symlink resolved inside the guest. With
-     * [followLast] false the final component is left as is (to act on a link itself).
-     */
     fun resolve(
         path: String,
         followLast: Boolean = true,
@@ -68,8 +61,9 @@ class GuestFs(
             val candidate = "$current/$part"
             val host = hostOf(candidate).toPath()
             val follow = followLast || pending.isNotEmpty()
-            if (follow && hops < 40 && Files.isSymbolicLink(host)) {
-                hops++
+            if (follow && Files.isSymbolicLink(host)) {
+                // Like the kernel's ELOOP: left unfollowed, Android would follow the link itself, out of the rootfs.
+                if (++hops > 40) throw IOException("too many levels of symbolic links: $path")
                 val target = Files.readSymbolicLink(host).toString()
                 if (target.startsWith("/")) current = ""
                 target.split('/').filter { it.isNotEmpty() && it != "." }.asReversed().forEach(pending::addFirst)
@@ -80,11 +74,19 @@ class GuestFs(
         return current.ifEmpty { "/" }
     }
 
-    /** The Android file for a guest path, symlinks resolved in the guest. */
+    /**
+     * The Android file for a guest path, symlinks resolved in the guest. It's never one the guest
+     * can't see, like the launcher's own files: a link swapped in after [resolve] fails here.
+     */
     fun host(
         path: String,
         followLast: Boolean = true,
-    ) = hostOf(resolve(path, followLast))
+    ): File {
+        val file = hostOf(resolve(path, followLast))
+        val real = (if (followLast) file else file.parentFile)?.canonicalFile
+        if (real != null && !inside(real)) throw IOException("outside Linux: $path")
+        return file
+    }
 
     fun isDir(path: String) = host(path).isDirectory
 
@@ -100,16 +102,16 @@ class GuestFs(
                 val path = child(base, name)
                 val self = hostOf(path)
                 val isLink = Files.isSymbolicLink(self.toPath())
-                val target = if (isLink) host(path) else self
-                val isDir = target.isDirectory
+                val target = if (isLink) runCatching { host(path) }.getOrNull() else self
+                val isDir = target?.isDirectory == true
                 GuestEntry(
                     name = name,
                     path = path,
                     isDir = isDir,
                     isLink = isLink,
-                    size = if (isDir) 0 else target.length(),
-                    modified = target.lastModified(),
-                    children = if (isDir) target.list()?.count { showHidden || !it.startsWith('.') } else null,
+                    size = if (isDir) 0 else target?.length() ?: 0,
+                    modified = target?.lastModified() ?: 0,
+                    children = if (isDir) target?.list()?.count { showHidden || !it.startsWith('.') } else null,
                 )
             }.sortedWith(compareBy<GuestEntry>({ !it.isDir }, { it.name.lowercase() }))
     }
@@ -121,6 +123,20 @@ class GuestFs(
         checkName(name)
         val path = child(dir, name)
         if (!host(path, followLast = false).mkdir()) throw IOException("cannot create $name")
+        return path
+    }
+
+    fun createFile(
+        dir: String,
+        name: String,
+    ): String {
+        checkName(name)
+        val path = child(dir, name)
+        try {
+            Files.createFile(host(path, followLast = false).toPath())
+        } catch (e: FileAlreadyExistsException) {
+            throw IOException("$name already exists")
+        }
         return path
     }
 
@@ -144,7 +160,6 @@ class GuestFs(
         Files.deleteIfExists(p)
     }
 
-    /** Copies or moves [paths] into [dir], renaming to "name (copy)" on clashes. */
     fun paste(
         paths: List<String>,
         dir: String,
@@ -158,7 +173,7 @@ class GuestFs(
             val name = freeName(destDir, src.name)
             val dest = host(child(destDir, name), followLast = false)
             if (move) {
-                if (parent(srcResolved) == destDir) continue // already here
+                if (parent(srcResolved) == destDir) continue
                 runCatching { Files.move(src.toPath(), dest.toPath()) }.getOrElse {
                     copyHost(src, dest)
                     deleteHost(src)
@@ -169,18 +184,10 @@ class GuestFs(
         }
     }
 
-    private fun freeName(
+    fun freeName(
         dir: String,
         name: String,
-    ): String {
-        fun exists(n: String) = Files.exists(hostOf(child(dir, n)).toPath(), LinkOption.NOFOLLOW_LINKS)
-        if (!exists(name)) return name
-        val stem = name.substringBeforeLast('.').takeIf { '.' in name && !name.startsWith('.') } ?: name
-        val ext = if (stem == name) "" else "." + name.substringAfterLast('.')
-        return generateSequence(1) { it + 1 }
-            .map { n -> if (n == 1) "$stem (copy)$ext" else "$stem (copy $n)$ext" }
-            .first { !exists(it) }
-    }
+    ): String = copyName(name) { Files.exists(hostOf(child(dir, it)).toPath(), LinkOption.NOFOLLOW_LINKS) }
 
     private fun copyHost(
         src: File,
@@ -200,4 +207,16 @@ class GuestFs(
     private fun checkName(name: String) {
         if (name.isBlank() || '/' in name || name == "." || name == "..") throw IOException("invalid name")
     }
+}
+
+fun copyName(
+    name: String,
+    taken: (String) -> Boolean,
+): String {
+    if (!taken(name)) return name
+    val stem = name.substringBeforeLast('.').takeIf { '.' in name && !name.startsWith('.') } ?: name
+    val ext = if (stem == name) "" else "." + name.substringAfterLast('.')
+    return generateSequence(1) { it + 1 }
+        .map { n -> if (n == 1) "$stem (copy)$ext" else "$stem (copy $n)$ext" }
+        .first { !taken(it) }
 }

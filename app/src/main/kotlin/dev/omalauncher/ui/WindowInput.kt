@@ -20,16 +20,12 @@ import kotlin.math.roundToInt
 
 private const val WHEEL_STEP = 15f
 
-/**
- * Routes pointer input over a Linux window's view to its surfaces. Mouse input
- * is forwarded as-is. Touch is mapped for a phone: tap = left click, long
- * press = right click, drag = scroll; clients with wl_touch get real touch.
- */
 fun Modifier.linuxWindowInput(
     wm: WindowManager,
     window: XdgToplevel,
+    onCursorTap: () -> Unit = {},
 ) = pointerInput(wm, window) {
-    handlePointer(wm, window, viewConfiguration.touchSlop, viewConfiguration.longPressTimeoutMillis)
+    handlePointer(wm, window, viewConfiguration.touchSlop, viewConfiguration.longPressTimeoutMillis, onCursorTap)
 }
 
 private fun XdgToplevel.hitTest(
@@ -42,6 +38,7 @@ private suspend fun PointerInputScope.handlePointer(
     window: XdgToplevel,
     touchSlop: Float,
     longPressMs: Long,
+    onCursorTap: () -> Unit,
 ) = awaitPointerEventScope {
     var mouseButtons = 0
     while (true) {
@@ -59,20 +56,27 @@ private suspend fun PointerInputScope.handlePointer(
         change.consume()
         if (!wm.onPress(window, hit) || hit == null) continue
 
-        // Clients with wl_touch (foot, GTK) get real touch: foot turns hold-and-drag into selection.
+        // foot turns hold-and-drag into selection.
         if (wm.wantsTouch(hit.surface)) {
             val id = change.id.value.toInt()
             wm.touchDown(hit, id)
+            var moved = false
+            var tapped = false
             while (true) {
                 val next = awaitPointerEvent()
                 val c = next.changes.firstOrNull { it.id == change.id } ?: break
-                // Taken by the home screen (a long press lifts a tile): the touch ends here.
-                if (c.isConsumed || !c.pressed) break
+                if (c.isConsumed) break
+                if (!c.pressed) {
+                    tapped = !moved && c.uptimeMillis - change.uptimeMillis < longPressMs
+                    break
+                }
                 c.consume()
-                val d = (c.position - start) / wm.scale.toFloat()
+                if ((c.position - start).getDistance() > touchSlop) moved = true
+                val d = (c.position - start) / hit.scale
                 wm.touchMotion(id, hit.x + d.x, hit.y + d.y)
             }
             wm.touchUp(id)
+            if (tapped && wm.onTextCursorRow(hit)) onCursorTap()
             continue
         }
 
@@ -98,7 +102,12 @@ private suspend fun PointerInputScope.handlePointer(
             }
             c.consume()
             if (!c.pressed) {
-                if (scrolling) wm.scrollStop() else if (!longPressed) wm.click(hit, BTN_LEFT)
+                if (scrolling) {
+                    wm.scrollStop()
+                } else if (!longPressed) {
+                    wm.click(hit, BTN_LEFT)
+                    if (wm.onTextCursorRow(hit)) onCursorTap()
+                }
                 break
             }
             if (!scrolling && !longPressed && (c.position - start).getDistance() > touchSlop) {
@@ -107,7 +116,7 @@ private suspend fun PointerInputScope.handlePointer(
             }
             if (scrolling) {
                 val d = c.position - last
-                wm.scroll(-d.x / wm.scale, -d.y / wm.scale, AXIS_SOURCE_FINGER)
+                wm.scroll(-d.x / hit.scale, -d.y / hit.scale, AXIS_SOURCE_FINGER)
             }
             last = c.position
         }
@@ -140,7 +149,6 @@ private fun handleMouse(
             (if (event.buttons.isTertiaryPressed) 4 else 0)
     val pressed = buttons and previousButtons.inv()
     if (pressed != 0 && !wm.onPress(window, hit)) return buttons
-    // Keep the grab on the pressed surface while dragging.
     if (previousButtons == 0 || wm.server.input.pointerFocus == hit?.surface) wm.pointerMove(hit)
     for ((bit, code) in BUTTONS) {
         if (pressed and bit != 0) wm.pointerButton(code, true)

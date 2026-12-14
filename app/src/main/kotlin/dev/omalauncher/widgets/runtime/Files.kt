@@ -1,6 +1,7 @@
 package dev.omalauncher.widgets.runtime
 
 import android.os.FileObserver
+import dev.omalauncher.system.readUpTo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -14,28 +15,25 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
-/** A watched file is read up to this much; widgets show a few values, not whole logs. */
 private const val MAX_FILE_BYTES = 1 shl 20
 
-/**
- * [file]'s text now and after every change, for `source x = file(...)`.
- * Changes arrive through inotify on its folder, so a file replaced by a rename
- * (how editors and `jq ... > tmp && mv` save) is seen too. A stat every few
- * seconds covers a folder that doesn't exist yet or was replaced. A missing
- * file reads as "".
- */
-fun watchFile(file: File): Flow<String> =
+/** Editors and `jq ... > tmp && mv` save by a rename, which inotify sees only on the folder. */
+fun watchFile(file: File): Flow<String> = watchFile { file }
+
+fun watchFile(locate: () -> File?): Flow<String> =
     callbackFlow {
         val changed = Channel<Unit>(Channel.CONFLATED)
         var observer: FileObserver? = null
         var watched: File? = null
 
-        fun watch() {
-            val dir = file.parentFile ?: return
-            if (observer != null && watched == dir && dir.isDirectory) return
+        fun watch(file: File?) {
+            if (observer != null && watched == file && file?.parentFile?.isDirectory == true) return
             observer?.stopWatching()
             observer = null
+            watched = null
+            val dir = file?.parentFile ?: return
             if (!dir.isDirectory) return
+            val name = file.name
             val mask = FileObserver.CLOSE_WRITE or FileObserver.MODIFY or FileObserver.MOVED_TO or FileObserver.MOVED_FROM or FileObserver.CREATE or FileObserver.DELETE
             observer =
                 object : FileObserver(dir, mask) {
@@ -43,25 +41,25 @@ fun watchFile(file: File): Flow<String> =
                         event: Int,
                         path: String?,
                     ) {
-                        if (path == file.name) changed.trySend(Unit)
+                        if (path == name) changed.trySend(Unit)
                     }
                 }.also { it.startWatching() }
-            watched = dir
+            watched = file
         }
 
         val loop =
             launch {
-                var stamp: Pair<Long, Long>? = null
+                var stamp: Pair<String, Pair<Long, Long>>? = null
                 var force = true
                 while (isActive) {
-                    watch()
-                    val now = file.lastModified() to file.length()
+                    val file = locate()
+                    watch(file)
+                    val now = file?.let { it.path to (it.lastModified() to it.length()) }
                     if (force || now != stamp) {
                         stamp = now
-                        send(read(file))
+                        send(file?.let(::read).orEmpty())
                     }
                     force = withTimeoutOrNull(if (observer != null) 30_000L else 5_000L) { changed.receive() } != null
-                    // A writer may still be at it; read once it's done.
                     if (force) delay(100)
                 }
             }
@@ -74,15 +72,5 @@ fun watchFile(file: File): Flow<String> =
 private fun read(file: File): String =
     runCatching {
         if (!file.isFile) return ""
-        file.inputStream().use { input ->
-            // Not readNBytes: that's API 33, and before it the call fails and every file reads as "".
-            val out = java.io.ByteArrayOutputStream()
-            val buffer = ByteArray(8192)
-            while (out.size() < MAX_FILE_BYTES) {
-                val read = input.read(buffer, 0, minOf(buffer.size, MAX_FILE_BYTES - out.size()))
-                if (read < 0) break
-                out.write(buffer, 0, read)
-            }
-            String(out.toByteArray(), Charsets.UTF_8).trimEnd()
-        }
+        String(file.inputStream().use { it.readUpTo(MAX_FILE_BYTES) }, Charsets.UTF_8).trimEnd()
     }.getOrDefault("")

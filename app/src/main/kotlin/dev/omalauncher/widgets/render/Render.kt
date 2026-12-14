@@ -1,6 +1,12 @@
 package dev.omalauncher.widgets.render
 
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.WindowInsets
 import android.os.Build
+import android.os.SystemClock
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,22 +23,43 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.PressGestureScope
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import dev.omalauncher.ui.RepeatDelay
+import dev.omalauncher.ui.RepeatInterval
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -46,96 +73,216 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorProducer
+import androidx.compose.ui.graphics.ImageBitmapConfig
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import dev.omalauncher.widgets.runtime.PicturePainter
+import dev.omalauncher.widgets.runtime.WidgetImage
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.focus.onFocusChanged
+import dev.omalauncher.ui.activateKeys
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import dev.omalauncher.ui.Mono
 import dev.omalauncher.ui.NerdSymbols
 import dev.omalauncher.ui.LauncherStyle
 import dev.omalauncher.ui.Palette
-import dev.omalauncher.ui.TerminalView
+import dev.omalauncher.ui.frame
+import dev.omalauncher.ui.holdsKeys
+import dev.omalauncher.ui.keyActivated
+import dev.omalauncher.ui.home.TerminalView
+import dev.omalauncher.ui.BrowserView
 import dev.omalauncher.widgets.lang.Action
 import dev.omalauncher.widgets.lang.Builtins
 import dev.omalauncher.widgets.lang.Env
+import dev.omalauncher.widgets.lang.MAX_FPS
+import dev.omalauncher.widgets.lang.Gradient
 import dev.omalauncher.widgets.lang.Lst
 import dev.omalauncher.widgets.lang.Null
 import dev.omalauncher.widgets.lang.Num
 import dev.omalauncher.widgets.lang.Obj
+import dev.omalauncher.ui.home.TerminalTiles
 import dev.omalauncher.widgets.lang.Str
 import dev.omalauncher.widgets.lang.Value
 import dev.omalauncher.widgets.lang.WNode
 import dev.omalauncher.widgets.lang.num
 import dev.omalauncher.widgets.lang.text
 import dev.omalauncher.widgets.runtime.WidgetInstance
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.max
 import kotlin.math.min
+import dev.omalauncher.widgets.lang.textOrNull
 
-/** Whether the home screen is hidden (drawer, full-screen panel); animated widgets stop ticking while it is. */
 val LocalHomeCovered = staticCompositionLocalOf<() -> Boolean> { { false } }
 
-/** The widget's content inside its tile: padding, optional background, and the node tree. */
+private val LocalScreenHidden = staticCompositionLocalOf<() -> Boolean> { { false } }
+
+val LocalInputFocus = staticCompositionLocalOf { false }
+
+/** A menu's window takes focus, which hides the keyboard. */
+val LocalMenuOpened = staticCompositionLocalOf<() -> Unit> { {} }
+
+val LocalHomeTiles = staticCompositionLocalOf<TerminalTiles?> { null }
+
 @Composable
 fun WidgetContent(
     inst: WidgetInstance,
     modifier: Modifier = Modifier,
-    /** The tile's size in grid cells, for `cols` and `rows`. */
     cells: Pair<Int, Int>? = null,
+    insets: WindowInsets? = null,
 ) {
     val program = inst.program
     SideEffect { inst.setTile(cells?.first, cells?.second, null, null) }
     val density = LocalDensity.current.density
     if (program.animated) FrameClock(inst, LocalHomeCovered.current)
     val bg = program.background
-    Column(
-        modifier
-            .onSizeChanged { inst.setTile(null, null, (it.width / density).toDouble(), (it.height / density).toDouble()) }
-            .then(if (bg != null) Modifier.drawBehind { Builtins.argb(inst.eval(bg, inst.root, "background"), inst)?.let { drawRect(Color(it)) } } else Modifier)
-            .padding(inset(program.padding)),
-    ) {
-        Nodes(program.root, inst.root, inst, this)
-    }
-}
-
-/** Widget text, 13sp as widgets were made for, whatever size the launcher's own text is. */
-internal val WidgetMono get() = Mono.copy(fontSize = 13.sp)
-
-/** The widget's screen { } block, filling [modifier]; `screenWidth` and `screenHeight` follow its size. */
-@Composable
-fun WidgetScreen(
-    inst: WidgetInstance,
-    modifier: Modifier = Modifier,
-) {
-    val nodes = inst.program.screen ?: return
-    if (inst.program.animated) FrameClock(inst) { false }
-    BoxWithConstraints(modifier) {
-        // Set before the nodes compose, so the first frame already has the size instead of null.
-        inst.setScreen(maxWidth.value.toDouble(), maxHeight.value.toDouble())
-        Column(Modifier.fillMaxSize()) {
-            Nodes(nodes, inst.root, inst, this)
+    OwnDirection(program.rtl) {
+        Column(
+            modifier
+                .onSizeChanged { inst.setTile(null, null, (it.width / density).toDouble(), (it.height / density).toDouble()) }
+                .then(
+                    if (bg != null) {
+                        Modifier.drawBehind {
+                            when (val v = inst.eval(bg, inst.root, "background")) {
+                                is Gradient -> if (program.level >= 10) drawRect(backgroundBrush(v, size, inst))
+                                else -> Builtins.argb(v, inst)?.let { drawRect(Color(it)) }
+                            }
+                        }
+                    } else {
+                        Modifier
+                    },
+                )
+                .then(if (insets != null) Modifier.windowInsetsPadding(insets) else Modifier)
+                .padding(inset(program.padding)),
+        ) {
+            CompositionLocalProvider(LocalLongPress provides program.isFace, LocalRipple provides program.isFace) {
+                Nodes(program.root, inst.root, inst, this)
+            }
         }
     }
 }
 
-/** A frame clock for widgets that read `time`, only while they're on screen ([covered] is false). */
+@Composable
+private fun OwnDirection(
+    rtl: Boolean,
+    content: @Composable () -> Unit,
+) = CompositionLocalProvider(LocalLayoutDirection provides if (rtl) LayoutDirection.Rtl else LayoutDirection.Ltr, content = content)
+
+val LocalLongPress = staticCompositionLocalOf { false }
+
+private val LocalRipple = staticCompositionLocalOf { false }
+
+private val LocalHug = staticCompositionLocalOf { false }
+
+/** Since owl 11; before, a Column's first Text took all the width the Row had left. */
+internal fun columnHugs(
+    level: Int,
+    sized: Boolean,
+    inRow: Boolean,
+    inHuggingColumn: Boolean,
+) = level >= 11 && !sized && (inRow || inHuggingColumn)
+
+class LongPressClaim {
+    @Volatile var at = 0L
+        private set
+
+    fun claim() {
+        at = android.os.SystemClock.uptimeMillis()
+    }
+}
+
+val LocalLongPressClaim = staticCompositionLocalOf<LongPressClaim?> { null }
+
+internal val WidgetMono get() = Mono.copy(fontSize = WIDGET_TEXT_SIZE, textAlign = TextAlign.Unspecified)
+
+private val WIDGET_TEXT_SIZE = 13.sp
+
+@Composable
+fun WidgetScreen(
+    inst: WidgetInstance,
+    modifier: Modifier = Modifier,
+    hidden: () -> Boolean = { false },
+) = CompositionLocalProvider(LocalScreenHidden provides hidden) { ScreenNodes(inst, modifier, Modifier.fillMaxSize(), ripple = true) }
+
+@Composable
+fun WidgetKeybar(
+    inst: WidgetInstance,
+    modifier: Modifier = Modifier,
+) = ScreenNodes(inst, modifier, Modifier.fillMaxWidth(), ripple = false, keys = true)
+
+@Composable
+fun WidgetStrip(
+    inst: WidgetInstance,
+    vertical: Boolean,
+    modifier: Modifier = Modifier,
+) = ScreenNodes(inst, modifier, if (vertical) Modifier.fillMaxHeight() else Modifier.fillMaxWidth(), ripple = true)
+
+@Composable
+private fun ScreenNodes(
+    inst: WidgetInstance,
+    modifier: Modifier,
+    column: Modifier,
+    ripple: Boolean,
+    keys: Boolean = false,
+) {
+    val nodes = inst.program.screen ?: return
+    if (inst.program.animated) FrameClock(inst, LocalScreenHidden.current)
+    OwnDirection(inst.program.rtl && !keys) {
+        BoxWithConstraints(modifier) {
+            inst.setScreen(maxWidth.value.toDouble(), maxHeight.value.toDouble())
+            Column(column) {
+                CompositionLocalProvider(LocalLongPress provides true, LocalRipple provides ripple) {
+                    Nodes(nodes, inst.root, inst, this)
+                }
+            }
+        }
+    }
+}
+
+/** On a 120 Hz screen, twice [MAX_FPS] costs twice the battery for motion that looks the same. */
 @Composable
 private fun FrameClock(
     inst: WidgetInstance,
@@ -143,12 +290,28 @@ private fun FrameClock(
 ) {
     LaunchedEffect(inst, covered) {
         val start = withFrameNanos { it }
+        inst.startClock(start)
         var frame = 0L
+        var unread = 0
+        var due = start
+        var last = start
         while (true) {
             if (covered()) snapshotFlow { covered() }.first { !it }
+            if (unread >= 3 && !inst.runsEachFrame) {
+                inst.awaitTimeRead()
+                unread = 0
+            }
+            val tick = (1e9 / inst.frameRate()).toLong()
             withFrameNanos { now ->
-                // Widgets that draw slowly get half the frame rate instead of stalling the home screen.
-                if (!inst.slow || frame++ % 2 == 0L) inst.time = (now - start) / 1e9
+                if (due - now > tick) due = now
+                if (now < due - tick / 4) return@withFrameNanos
+                due = if (now - due > tick) now + tick else due + tick
+                if (inst.slow && frame++ % 2 != 0L) return@withFrameNanos
+                unread = if (inst.timeRead) 0 else unread + 1
+                inst.timeRead = false
+                inst.time = (now - start) / 1e9
+                inst.frame((now - last) / 1e9)
+                last = now
             }
         }
     }
@@ -179,12 +342,10 @@ private fun Node(
         }
         is WNode.For -> {
             val list by remember(node, env) { derivedStateOf(structuralEqualityPolicy()) { inst.eval(node.list, env, "for") } }
-            val items = items(list)
+            val items = Builtins.iterable(list)
             items.forEachIndexed { i, v ->
                 val k: Any = node.key?.let { inst.eval(it, env.child(v, Num(i.toDouble())), "for key") } ?: i
                 key(k) {
-                    // The row's frame stays the same as its item changes or it moves: only what
-                    // reads the changed parts recomposes, instead of the row being built anew.
                     val item = rememberUpdatedState(v)
                     val index = rememberUpdatedState(i)
                     val child = remember(env) { env.childLazy(arrayOf<() -> Value>({ item.value }, { Num(index.value.toDouble()) })) }
@@ -203,7 +364,6 @@ private fun Node(
             Nodes(node.children, frame, inst, parent)
         }
         is WNode.Use -> {
-            // Parameters are evaluated in the caller, lazily, so they stay reactive.
             val inner =
                 remember(node, env) {
                     val where = "${node.component} parameter"
@@ -217,24 +377,142 @@ private fun Node(
                 Box(common(p, parent)) { Nodes(node.body, inner, inst, this) }
             }
         }
-        is WNode.Draw -> {} // only inside Canvas, which draws them itself
+        is WNode.Draw -> {}
     }
 }
 
-internal fun items(v: Value): List<Value> =
-    when (v) {
-        is Lst -> v.items
-        is Obj -> v.fields.map { (k, x) -> Obj(mapOf("key" to Str(k), "value" to x)) }
-        else -> emptyList()
-    }.let { if (it.size > Builtins.MAX_LIST) it.subList(0, Builtins.MAX_LIST) else it } // take() would copy every list, every frame
-
 private val SIZING = setOf("width", "height", "size", "fill", "weight")
 
-/** Lengths past this, in dp, are clamped: in a scrolling Column a bigger one can't be represented and fails the layout. */
+/** Compose can't represent a bigger one in a scrolling Column, and fails the layout. */
 private const val MAX_DP = 4000.0
 
-/** A padding in dp: Compose throws on a negative or NaN one. */
+private const val STOPPED_MS = 40L
+
+/** Compose throws on a negative or NaN padding. */
 private fun inset(n: Double) = (if (n >= 0) n.coerceAtMost(MAX_DP) else 0.0).dp
+
+private sealed interface Slice {
+    class One(
+        val node: WNode,
+    ) : Slice
+
+    class Many(
+        val node: WNode.For,
+        val items: List<Value>,
+        val keys: List<String>,
+    ) : Slice
+}
+
+/** Two keys the same crash a lazy list. */
+internal fun lazyKeys(
+    at: Int,
+    bases: List<String>,
+): List<String> {
+    val seen = HashSet<String>(bases.size * 2)
+    return bases.map { b ->
+        val base = "$at:$b"
+        var k = base
+        var n = 0
+        while (!seen.add(k)) k = base + "#" + ++n
+        k
+    }
+}
+
+@Composable
+private fun forSlice(
+    node: WNode.For,
+    at: Int,
+    env: Env,
+    inst: WidgetInstance,
+): Slice.Many {
+    val list = remember(node, env) { derivedStateOf(structuralEqualityPolicy()) { inst.eval(node.list, env, "for") } }
+    val slice by remember(node, env, at) {
+        derivedStateOf {
+            val items = Builtins.iterable(list.value)
+            val bases = items.mapIndexed { i, v -> node.key?.let { inst.eval(it, env.child(v, Num(i.toDouble())), "for key").toString() } ?: "$i" }
+            Slice.Many(node, items, lazyKeys(at, bases))
+        }
+    }
+    return slice
+}
+
+@Composable
+private fun ForItem(
+    node: WNode.For,
+    value: Value,
+    index: Int,
+    env: Env,
+    inst: WidgetInstance,
+) {
+    val item = rememberUpdatedState(value)
+    val i = rememberUpdatedState(index)
+    val child = remember(env) { env.childLazy(arrayOf<() -> Value>({ item.value }, { Num(i.value.toDouble()) })) }
+    if (node.body.size == 1) Node(node.body[0], child, inst, null) else Column { Nodes(node.body, child, inst, this) }
+}
+
+/** Compose can't measure a lazy list with no height to fill, as inside a scrolling Column. */
+@Composable
+private fun LazyNodes(
+    nodes: List<WNode>,
+    env: Env,
+    inst: WidgetInstance,
+    modifier: Modifier,
+    columns: Int?,
+    justify: Arrangement.Vertical?,
+    alignment: Alignment.Horizontal,
+    gap: androidx.compose.ui.unit.Dp,
+    reverse: Boolean,
+    scrollToItem: Int? = null,
+) {
+    val arrangement = justify ?: Arrangement.spacedBy(gap, if (reverse) Alignment.Bottom else Alignment.Top)
+    val slices = nodes.mapIndexed { at, n -> if (n is WNode.For) forSlice(n, at, env, inst) else Slice.One(n) }
+    val listState = rememberLazyListState()
+    val gridState = rememberLazyGridState()
+    val hidden = LocalScreenHidden.current
+    LaunchedEffect(scrollToItem) {
+        if (scrollToItem != null && scrollToItem >= 0) listState.animateScrollToItem(scrollToItem)
+    }
+    LaunchedEffect(hidden) {
+        snapshotFlow { hidden() }.collect {
+            if (it) {
+                listState.scrollToItem(0)
+                gridState.scrollToItem(0)
+            }
+        }
+    }
+    if (reverse) {
+        val keys = slices.map { (it as? Slice.Many)?.keys }
+        LaunchedEffect(keys) {
+            listState.scrollToItem(0)
+            gridState.scrollToItem(0)
+        }
+    }
+    BoxWithConstraints(modifier, propagateMinConstraints = true) {
+        when {
+            !constraints.hasBoundedHeight && columns == null ->
+                Column(verticalArrangement = arrangement, horizontalAlignment = alignment) { Nodes(nodes, env, inst, this) }
+            !constraints.hasBoundedHeight -> Grid(Modifier, columns!!, gap) { Nodes(nodes, env, inst, null) }
+            columns == null ->
+                LazyColumn(state = listState, verticalArrangement = arrangement, horizontalAlignment = alignment, reverseLayout = reverse) {
+                    slices.forEachIndexed { at, slice ->
+                        when (slice) {
+                            is Slice.One -> item(key = "$at") { Node(slice.node, env, inst, null) }
+                            is Slice.Many -> items(slice.items.size, key = { slice.keys[it] }) { i -> ForItem(slice.node, slice.items[i], i, env, inst) }
+                        }
+                    }
+                }
+            else ->
+                LazyVerticalGrid(GridCells.Fixed(columns), state = gridState, verticalArrangement = arrangement, horizontalArrangement = Arrangement.spacedBy(gap), reverseLayout = reverse) {
+                    slices.forEachIndexed { at, slice ->
+                        when (slice) {
+                            is Slice.One -> item(key = "$at") { Node(slice.node, env, inst, null) }
+                            is Slice.Many -> items(slice.items.size, key = { slice.keys[it] }) { i -> ForItem(slice.node, slice.items[i], i, env, inst) }
+                        }
+                    }
+                }
+        }
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -246,22 +524,34 @@ private fun Element(
 ) {
     val p = remember(el, env) { Props(el, env, inst) }
     if (p.has("visible") && p.observe("visible")?.truthy == false) return
-    val mod = common(p, parent)
+    val mod = common(p, if (el.kind == "Popup") null else parent)
     val sized = SIZING.any { p.has(it) }
+    val pull = el.handlers["onPull"]?.let { pullToRefresh(it, env, inst) } ?: Modifier
     when (el.kind) {
         "Column" -> {
             val gap = (p.observe("gap")?.num() ?: 4.0).dp
-            val align = p.observe("align")?.toString()
-            Column(
-                mod.then(if (p.observe("scroll")?.truthy == true) Modifier.verticalScroll(rememberScrollState()) else Modifier),
-                verticalArrangement = vertical(p.observe("justify")?.toString(), gap),
-                horizontalAlignment =
-                    when (align) {
-                        "center" -> Alignment.CenterHorizontally
-                        "end" -> Alignment.End
-                        else -> Alignment.Start
-                    },
-            ) { Nodes(el.children, env, inst, this) }
+            val arrangement = vertical(p.observe("justify")?.toString(), gap)
+            val alignment =
+                when (p.observe("align")?.toString()) {
+                    "center" -> Alignment.CenterHorizontally
+                    "end" -> Alignment.End
+                    else -> Alignment.Start
+                }
+            if (p.observe("lazy")?.truthy == true) {
+                LazyNodes(
+                    el.children, env, inst, mod.then(pull), null, arrangement.takeIf { p.has("justify") }, alignment, gap, p.observe("reverse")?.truthy == true,
+                    (p.observe("scroll") as? Num)?.v?.takeIf { it.isFinite() }?.toInt(),
+                )
+            } else {
+                val hug = columnHugs(inst.program.level, sized, parent is RowScope, parent is ColumnScope && LocalHug.current)
+                HoldingPopups(el, mod, env, inst) { m, children ->
+                    Column(
+                        m.then(pull).then(if (p.observe("scroll")?.truthy == true) Modifier.scrolls(rememberScrollState()) else Modifier),
+                        verticalArrangement = arrangement,
+                        horizontalAlignment = alignment,
+                    ) { CompositionLocalProvider(LocalHug provides hug) { Nodes(children, env, inst, this) } }
+                }
+            }
         }
         "Row", "Flow" -> {
             val gap = (p.observe("gap")?.num() ?: 8.0).dp
@@ -272,20 +562,32 @@ private fun Element(
                     else -> Alignment.CenterVertically
                 }
             val arr = horizontal(p.observe("justify")?.toString(), gap)
-            if (el.kind == "Flow" || p.observe("wrap")?.truthy == true) {
-                FlowRow(mod, horizontalArrangement = arr, verticalArrangement = Arrangement.spacedBy(gap), itemVerticalAlignment = vertical) {
-                    Nodes(el.children, env, inst, this)
+            HoldingPopups(el, mod, env, inst) { m, children ->
+                if (el.kind == "Flow" || p.observe("wrap")?.truthy == true) {
+                    FlowRow(m, horizontalArrangement = arr, verticalArrangement = Arrangement.spacedBy(gap), itemVerticalAlignment = vertical) {
+                        Nodes(children, env, inst, this)
+                    }
+                } else {
+                    val scroll = if (p.observe("scroll")?.truthy == true) Modifier.scrolls(rememberScrollState(), sideways = true) else Modifier
+                    Row(m.then(scroll), horizontalArrangement = arr, verticalAlignment = vertical) { Nodes(children, env, inst, this) }
                 }
-            } else {
-                Row(mod, horizontalArrangement = arr, verticalAlignment = vertical) { Nodes(el.children, env, inst, this) }
             }
         }
         "Box" -> Box(mod, contentAlignment = boxAlign(p.observe("align")?.toString())) { Nodes(el.children, env, inst, this) }
-        "Grid" -> Grid(mod, (p.observe("columns")?.num() ?: 2.0).toInt().coerceIn(1, 12), (p.observe("gap")?.num() ?: 6.0).dp) { Nodes(el.children, env, inst, null) }
-        "Text" -> TextNode(p, mod)
+        "Popup" -> PopupNode(el, p, mod, env, inst)
+        "Grid" -> {
+            val columns = (p.observe("columns")?.num() ?: 2.0).toInt().coerceIn(1, 12)
+            val gap = inset(p.observe("gap")?.num() ?: 6.0)
+            if (p.observe("lazy")?.truthy == true) {
+                LazyNodes(el.children, env, inst, mod.then(pull), columns, null, Alignment.Start, gap, p.observe("reverse")?.truthy == true)
+            } else {
+                Grid(mod, columns, gap) { Nodes(el.children, env, inst, null) }
+            }
+        }
+        "Text" -> TextNode(p, mod, parent is RowScope && inst.program.level >= 10 || parent is ColumnScope && LocalHug.current)
         "Button" -> {
             val color = p.color("color") { Palette.accent }
-            val radius = p.float("radius", 8f * LauncherStyle.corners.scale)
+            val radius = p.float("radius", 8f * LauncherStyle.cornerScale)
             Box(
                 mod
                     .drawBehind {
@@ -336,10 +638,9 @@ private fun Element(
             val thickness = p.float("thickness", 2f)
             Spacer(
                 mod.then(if (sized) Modifier else Modifier.fillMaxWidth().height(48.dp)).drawBehind {
-                    val points = items(p.now("values") ?: return@drawBehind).mapNotNull { it.num()?.toFloat() }
+                    val points = Builtins.iterable(p.now("values") ?: return@drawBehind).mapNotNull { it.num()?.toFloat() }
                     if (points.size < 2) return@drawBehind
                     val lo = p.now("min")?.num()?.toFloat() ?: 0f
-                    // Auto-scaled lines get headroom so the peak isn't glued to the top edge.
                     val hi = p.now("max")?.num()?.toFloat() ?: (lo + (points.max() - lo) * 1.15f).coerceAtLeast(lo + 1f)
                     val path = Path()
                     points.forEachIndexed { i, v ->
@@ -363,11 +664,13 @@ private fun Element(
             )
         }
         "Image" -> {
-            val src = p.observe("src")?.toString().orEmpty()
-            val bitmap =
+            val src = p.observe("src").textOrNull().orEmpty()
+            DisposableEffect(inst, src) {
+                inst.imageShown(src, true)
+                onDispose { inst.imageShown(src, false) }
+            }
+            val image =
                 if (src.startsWith("media:")) {
-                    // Album art isn't a file to watch: look again whenever a source (the media one) updates,
-                    // but recompose only when the art itself changed, not on every tick of every source.
                     remember(src) {
                         derivedStateOf(referentialEqualityPolicy()) {
                             inst.updates.intValue
@@ -377,20 +680,23 @@ private fun Element(
                 } else {
                     inst.image(src)
                 }
-            val tint = p.observe("tint")?.let { p.color(it) }
-            if (bitmap != null) {
-                Image(
-                    bitmap,
-                    null,
-                    mod,
-                    contentScale =
-                        when (p.observe("fit")?.toString()) {
-                            "cover" -> ContentScale.Crop
-                            "fill" -> ContentScale.FillBounds
-                            else -> ContentScale.Fit
-                        },
-                    colorFilter = tint?.let { ColorFilter.tint(it) },
-                )
+            val scale =
+                when (p.observe("fit")?.toString()) {
+                    "cover" -> ContentScale.Crop
+                    "fill" -> ContentScale.FillBounds
+                    else -> ContentScale.Fit
+                }
+            when (image) {
+                is WidgetImage.Raster -> {
+                    val bitmap = image.bitmap
+                    val tint = p.observe("tint")?.let { p.color(it) } ?: Palette.foreground.takeIf { bitmap.config == ImageBitmapConfig.Alpha8 }
+                    Image(bitmap, p.observe("label")?.toString(), mod, contentScale = scale, colorFilter = tint?.let { ColorFilter.tint(it) })
+                }
+                is WidgetImage.Vector -> {
+                    val tint = p.observe("tint")?.let { p.color(it) }
+                    Image(remember(image) { PicturePainter(image) }, p.observe("label")?.toString(), mod, contentScale = scale, colorFilter = tint?.let { ColorFilter.tint(it) })
+                }
+                null -> {}
             }
         }
         "Canvas" -> CanvasNode(p, mod.then(if (sized) Modifier else Modifier.fillMaxSize()))
@@ -409,10 +715,26 @@ private fun Element(
         "Terminal" -> {
             val command = p.observe("command")
             val fontSize = p.observe("fontSize")?.num()
-            // A command built from a value still loading waits for it, rather than starting a shell and restarting.
             if (command != Null) {
                 val term = remember(el, command, fontSize) { inst.terminal(el, command?.toString(), fontSize) }
                 TerminalView(term, mod.then(if (sized) Modifier else Modifier.fillMaxSize()))
+            }
+        }
+        "Browser" -> {
+            val url = p.observe("url")?.takeIf { it != Null }?.toString()
+            // Script off unless the node asks: it's what makes a page able to do anything on its own.
+            val js = p.observe("js")?.truthy == true
+            // A NaN or negative zoom throws as the page's text size is worked out.
+            val zoom = p.observe("zoom")?.num()?.takeIf { it.isFinite() && it > 0 } ?: 1.0
+            if (url != null) {
+                val page = remember(el, url, js, zoom) { inst.browser(el, url, js, zoom) }
+                BrowserView(
+                    page,
+                    mod.then(if (sized) Modifier else Modifier.fillMaxSize()),
+                    onTitle = el.handlers["onTitle"]?.let { a -> { v: String -> a.run(p.env, listOf(Str(v))) } },
+                    onNavigate = el.handlers["onNavigate"]?.let { a -> { v: String -> a.run(p.env, listOf(Str(v))) } },
+                    onProgress = el.handlers["onProgress"]?.let { a -> { v: Double -> a.run(p.env, listOf(Num(v))) } },
+                )
             }
         }
     }
@@ -457,6 +779,27 @@ private fun boxAlign(a: String?) =
         else -> Alignment.TopStart
     }
 
+/** Compose throws on a scroll measured with no limit, as inside something that already scrolls the same way (Play, 1.4.0). */
+private fun Modifier.scrolls(
+    state: ScrollState,
+    sideways: Boolean = false,
+): Modifier =
+    layout { measurable, constraints ->
+        val bounded =
+            when {
+                sideways && !constraints.hasBoundedWidth ->
+                    Constraints.fitPrioritizingHeight(constraints.minWidth, UNBOUNDED_PX, constraints.minHeight, constraints.maxHeight)
+                !sideways && !constraints.hasBoundedHeight ->
+                    Constraints.fitPrioritizingWidth(constraints.minWidth, constraints.maxWidth, constraints.minHeight, UNBOUNDED_PX)
+                else -> constraints
+            }
+        val placeable = measurable.measure(bounded)
+        layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+    }.then(if (sideways) Modifier.horizontalScroll(state) else Modifier.verticalScroll(state))
+
+/** Small enough to fit a Constraints next to any screen's other side. */
+private const val UNBOUNDED_PX = 1 shl 17
+
 private fun padding(v: Value?): PaddingValues? {
     val n = v?.num()
     if (n != null) return PaddingValues(inset(n))
@@ -468,17 +811,13 @@ private fun padding(v: Value?): PaddingValues? {
     }
 }
 
-/**
- * Modifiers every node takes. Sizes are read in composition; offset in
- * placement; opacity, rotation, scale, background and border in drawing, so
- * changing them never recomposes.
- */
 @Composable
 private fun common(
     p: Props,
     parent: Any?,
 ): Modifier {
     var m: Modifier = Modifier
+    val held = remember { mutableStateOf(false) }
     p.observe("weight")?.num()?.toFloat()?.takeIf { it > 0f }?.let { w ->
         m =
             when (parent) {
@@ -496,10 +835,11 @@ private fun common(
     p.observe("width")?.num()?.let { m = m.width(it.coerceAtMost(MAX_DP).dp) }
     p.observe("height")?.num()?.let { m = m.height(it.coerceAtMost(MAX_DP).dp) }
     if (p.has("offset")) {
+        val offset = p.offset(held)
         m =
-            m.offset {
-                val o = p.now("offset") as? Lst
-                IntOffset(((o?.items?.getOrNull(0)?.num() ?: 0.0) * density).toInt(), ((o?.items?.getOrNull(1)?.num() ?: 0.0) * density).toInt())
+            m.absoluteOffset {
+                val o = offset()
+                IntOffset((o.x * density).toInt(), (o.y * density).toInt())
             }
     }
     val hasLayer = p.has("opacity") || p.has("rotation") || p.has("scale") || p.has("clip")
@@ -508,7 +848,8 @@ private fun common(
         val rotation = p.float("rotation", 0f)
         val scale = p.float("scale", 1f)
         val clip = p.observe("clip")?.truthy == true
-        val radius = p.observe("radius")?.num() ?: 0.0
+        // A shape with a negative or NaN corner throws when it's laid out (Play, 0.13.0).
+        val radius = p.observe("radius")?.num()?.takeIf { it > 0 }?.coerceAtMost(MAX_DP) ?: 0.0
         m =
             m.graphicsLayer {
                 alpha = opacity().coerceIn(0f, 1f)
@@ -523,27 +864,38 @@ private fun common(
                 }
             }
     }
+    if (p.has("frost")) m = m.frost(p, p.float("radius", if (p.has("border")) 8f * LauncherStyle.cornerScale else 0f))
     if (p.has("background") || p.has("border")) {
         val bg = p.color("background") { Color.Transparent }
         val borderColor = p.color("borderColor") { Palette.border }
         val border = p.float("border", 0f)
-        // Bordered elements (buttons, frames) follow the launcher's corner style unless they set a radius.
-        val radius = p.float("radius", if (p.has("border")) 8f * LauncherStyle.corners.scale else 0f)
+        val radius = p.float("radius", if (p.has("border")) 8f * LauncherStyle.cornerScale else 0f)
+        val gradients = p.inst.program.level >= 10 && p.has("background") && "background" !in p.el.animations
         m =
             m.drawBehind {
                 val r = CornerRadius(radius().dp.toPx())
-                drawRoundRect(bg(), cornerRadius = r)
+                if (gradients) {
+                    when (val v = p.now("background")) {
+                        is Gradient -> drawRoundRect(backgroundBrush(v, size, p.inst), cornerRadius = r)
+                        else -> p.color(v)?.let { drawRoundRect(it, cornerRadius = r) }
+                    }
+                } else {
+                    drawRoundRect(bg(), cornerRadius = r)
+                }
                 val w = border().dp.toPx()
                 if (w > 0f) drawRoundRect(borderColor(), Offset(w / 2, w / 2), Size(size.width - w, size.height - w), r, style = Stroke(w))
             }
     }
-    m = m.then(handlers(p))
+    m = m.then(handlers(p, held))
     padding(p.observe("padding"))?.let { m = m.padding(it) }
     return m
 }
 
 @Composable
-private fun handlers(p: Props): Modifier {
+private fun handlers(
+    p: Props,
+    held: MutableState<Boolean>,
+): Modifier {
     val el = p.el
     if (el.handlers.isEmpty()) return Modifier
     val density = LocalDensity.current.density
@@ -552,61 +904,390 @@ private fun handlers(p: Props): Modifier {
         a: Action,
         vararg v: Float,
     ) = a.run(p.env, v.map { Num((it / density).toDouble()) })
-    el.handlers["onTap"]?.let { a ->
-        m = m.pointerInput(el, p.env) { detectTapGestures { o -> fire(a, o.x, o.y) } }
+    val tap = el.handlers["onTap"]
+    val long = el.handlers["onLongPress"]?.takeIf { LocalLongPress.current }
+    val haptics = LocalHapticFeedback.current
+    val claim = LocalLongPressClaim.current
+    if (tap != null || long != null) {
+        val presses = remember { MutableInteractionSource() }
+        val ripple = LocalRipple.current && p.observe("ripple")?.truthy != false
+        if (ripple) m = m.ripple(presses, p.float("radius", if (el.kind == "Button" || p.has("border")) 8f * LauncherStyle.cornerScale else 0f))
+        m =
+            m.pointerInput(el, p.env, long != null, ripple) {
+                detectTapGestures(
+                    onPress = { o -> if (ripple) press(presses, o) },
+                    onLongPress =
+                        long?.let { a ->
+                            { o ->
+                                claim?.claim()
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                fire(a, o.x, o.y)
+                            }
+                        },
+                    onTap = tap?.let { a -> { o -> fire(a, o.x, o.y) } },
+                )
+            }.then(keyFocus(p, tap, long) { a, x, y -> fire(a, x, y) })
     }
     el.handlers["onDrag"]?.let { a ->
-        m = m.pointerInput(el, p.env) { detectDragGestures { change, drag -> change.consume(); fire(a, drag.x, drag.y, change.position.x, change.position.y) } }
+        val end = el.handlers["onDragEnd"]
+        val axis = p.now("drag")?.toString()
+        m =
+            m.pointerInput(el, p.env, axis) {
+                val velocity = VelocityTracker()
+                var travelled = Offset.Zero
+                var lastMove = 0L
+                val start: (Offset) -> Unit = {
+                    held.value = true
+                    velocity.resetTracking()
+                    travelled = Offset.Zero
+                }
+                fun move(
+                    change: PointerInputChange,
+                    dx: Float,
+                    dy: Float,
+                ) {
+                    change.consume()
+                    travelled += Offset(dx, dy)
+                    lastMove = change.uptimeMillis
+                    velocity.addPosition(change.uptimeMillis, travelled)
+                    fire(a, dx, dy, change.position.x, change.position.y)
+                }
+                fun ended(cancelled: Boolean) {
+                    held.value = false
+                    // The velocity tracker only sees moves: a finger that stopped before it lifted would keep its last speed.
+                    val still = SystemClock.uptimeMillis() - lastMove > STOPPED_MS
+                    val v = if (cancelled || still) Velocity.Zero else velocity.calculateVelocity()
+                    end?.let { fire(it, v.x, v.y) }
+                }
+                when (axis) {
+                    "horizontal" -> detectHorizontalDragGestures(start, { ended(false) }, { ended(true) }) { change, dx -> move(change, dx, 0f) }
+                    "vertical" -> detectVerticalDragGestures(start, { ended(false) }, { ended(true) }) { change, dy -> move(change, 0f, dy) }
+                    else -> detectDragGestures(start, { ended(false) }, { ended(true) }) { change, drag -> move(change, drag.x, drag.y) }
+                }
+            }
+    }
+    el.handlers["onTouch"]?.let { a ->
+        m =
+            m.pointerInput(el, p.env) {
+                val starts = HashMap<Long, Offset>()
+                fun dp(v: Float) = Num((v / density).toDouble())
+                try {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val had = starts.isNotEmpty()
+                            val touches = ArrayList<Value>(event.changes.size)
+                            for (c in event.changes) {
+                                if (!c.pressed) {
+                                    starts.remove(c.id.value)
+                                    continue
+                                }
+                                val start = starts.getOrPut(c.id.value) { c.position }
+                                if (c.positionChanged()) c.consume()
+                                touches += Obj(mapOf("id" to Num(c.id.value.toDouble()), "x" to dp(c.position.x), "y" to dp(c.position.y), "startX" to dp(start.x), "startY" to dp(start.y)))
+                            }
+                            if (touches.isEmpty() && !had) continue
+                            a.run(p.env, listOf(Lst(touches)))
+                        }
+                    }
+                } finally {
+                    if (starts.isNotEmpty()) a.run(p.env, listOf(Lst(emptyList())))
+                }
+            }
+    }
+    val press = el.handlers["onPress"]
+    val release = el.handlers["onRelease"]
+    if (press != null || release != null) {
+        if (tap == null && long == null) m = m.then(keyPressed(p, press, release))
+        m =
+            m.pointerInput(el, p.env) {
+                coroutineScope {
+                    val scope = this
+                    awaitEachGesture {
+                        val at = awaitFirstDown(requireUnconsumed = false).position
+                        val repeating =
+                            press?.let { a ->
+                                fun run(n: Int) = a.run(p.env, listOf(Num((at.x / density).toDouble()), Num((at.y / density).toDouble()), Num(n.toDouble())))
+                                run(0)
+                                if (p.now("repeats")?.truthy != true) return@let null
+                                scope.launch {
+                                    delay(RepeatDelay)
+                                    var n = 1
+                                    while (true) {
+                                        run(n++)
+                                        delay(RepeatInterval)
+                                    }
+                                }
+                            }
+                        try {
+                            waitForUpOrCancellation()
+                        } finally {
+                            repeating?.cancel()
+                            release?.run(p.env, emptyList())
+                        }
+                    }
+                }
+            }
     }
     return m
 }
+
+private suspend fun PressGestureScope.press(
+    presses: MutableInteractionSource,
+    at: Offset,
+) {
+    val early = withTimeoutOrNull(PRESS_DELAY_MS) { tryAwaitRelease() }
+    if (early == false) return
+    val press = PressInteraction.Press(at)
+    presses.emit(press)
+    val released = early ?: tryAwaitRelease()
+    presses.emit(if (released) PressInteraction.Release(press) else PressInteraction.Cancel(press))
+}
+
+private const val PRESS_DELAY_MS = 64L
+
+@Composable
+private fun keyPressed(
+    p: Props,
+    press: Action?,
+    release: Action?,
+): Modifier {
+    val density = LocalDensity.current.density
+    val bounds = remember { mutableStateOf(IntSize.Zero) }
+    val held = remember { booleanArrayOf(false, false) }
+    fun run(n: Int) =
+        press?.run(p.env, listOf(Num((bounds.value.width / 2f / density).toDouble()), Num((bounds.value.height / 2f / density).toDouble()), Num(n.toDouble())))
+    fun letGo() {
+        if (!held[1]) return
+        held[1] = false
+        release?.run(p.env, emptyList())
+    }
+    return Modifier
+        .onSizeChanged { bounds.value = it }
+        .onFocusChanged {
+            held[0] = it.isFocused
+            if (!it.isFocused) letGo()
+        }.onPreviewKeyEvent { e ->
+            if (e.key !in activateKeys || !held[0]) return@onPreviewKeyEvent false
+            when (e.type) {
+                KeyEventType.KeyDown -> {
+                    val n = e.nativeKeyEvent.repeatCount
+                    if (n == 0) {
+                        held[1] = true
+                        run(0)
+                    } else if (held[1] && p.now("repeats")?.truthy == true) {
+                        run(n)
+                    }
+                }
+                KeyEventType.KeyUp -> letGo()
+            }
+            true
+        }.then(keyFocus(p, null, null) { _, _, _ -> })
+}
+
+@Composable
+private fun keyFocus(
+    p: Props,
+    tap: Action?,
+    long: Action?,
+    fire: (Action, Float, Float) -> Unit,
+): Modifier {
+    val haptics = LocalHapticFeedback.current
+    val claim = LocalLongPressClaim.current
+    val bounds = remember { mutableStateOf(IntSize.Zero) }
+    val radius = p.float("radius", (if (p.has("border")) 8f else 4f) * LauncherStyle.cornerScale)
+    fun at(a: Action) = fire(a, bounds.value.width / 2f, bounds.value.height / 2f)
+    return Modifier
+        .onSizeChanged { bounds.value = it }
+        .keyActivated(
+            onTap = tap?.let { { at(it) } },
+            onLongPress =
+                long?.let {
+                    {
+                        claim?.claim()
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        at(it)
+                    }
+                },
+            ring = true,
+            radius = radius,
+        )
+}
+
+internal fun backgroundBrush(
+    g: Gradient,
+    size: Size,
+    inst: WidgetInstance,
+): Brush {
+    val colors = g.colors.map { Color(Builtins.argb(it, inst) ?: 0) }
+    val c = g.coords
+    return if (g.radial) {
+        Brush.radialGradient(colors, Offset(c[0] * size.width, c[1] * size.height), (c[2] * max(size.width, size.height)).coerceAtLeast(0.01f))
+    } else {
+        Brush.linearGradient(colors, Offset(c[0] * size.width, c[1] * size.height), Offset(c[2] * size.width, c[3] * size.height))
+    }
+}
+
+internal fun spans(
+    v: Value,
+    inst: WidgetInstance,
+): AnnotatedString =
+    buildAnnotatedString {
+        for (piece in Builtins.iterable(v)) {
+            val f = (piece as? Obj)?.fields
+            if (f == null) {
+                append(piece.spanText())
+                continue
+            }
+            val style =
+                SpanStyle(
+                    color = f["color"]?.let { c -> Builtins.argb(c, inst)?.let(::Color) } ?: Color.Unspecified,
+                    fontFamily = f["font"]?.let { fontFamily(it, inst) },
+                    fontSize = textUnit(f["fontSize"]) ?: androidx.compose.ui.unit.TextUnit.Unspecified,
+                    fontWeight = weight(f["fontWeight"]) ?: if (f["bold"]?.truthy == true) FontWeight.Bold else null,
+                    fontStyle = if (f["italic"]?.truthy == true) FontStyle.Italic else null,
+                    letterSpacing = textUnit(f["letterSpacing"]) ?: androidx.compose.ui.unit.TextUnit.Unspecified,
+                )
+            withStyle(style) { append(f["text"]?.spanText().orEmpty()) }
+        }
+    }
+
+private fun Value.spanText() = if (this is Str) v else text()
+
+internal fun fontFamily(
+    v: Value?,
+    inst: WidgetInstance,
+): FontFamily =
+    when (val name = v.textOrNull()) {
+        null, "mono" -> LauncherStyle.font
+        "sans" -> FontFamily.SansSerif
+        "serif" -> FontFamily.Serif
+        "icon" -> NerdSymbols
+        else -> if (inst.program.level >= 10) inst.font(name) ?: LauncherStyle.font else LauncherStyle.font
+    }
+
+internal fun weight(v: Value?) = v?.num()?.takeIf { it.isFinite() }?.let { FontWeight(it.toInt().coerceIn(1, 1000)) }
+
+/** Compose throws on a NaN size or spacing as text is laid out. */
+internal fun textUnit(v: Value?) = v?.num()?.takeIf { it.isFinite() }?.coerceIn(-1000.0, 1000.0)?.sp
 
 @Composable
 private fun TextNode(
     p: Props,
     mod: Modifier,
+    hug: Boolean,
 ) {
     val style = p.observe("style")?.toString()
-    val base =
+    val size =
         when (style) {
-            "huge" -> WidgetMono.copy(fontSize = 44.sp)
-            "title" -> WidgetMono.copy(fontSize = 20.sp)
-            "small", "label" -> WidgetMono.copy(fontSize = 11.sp)
-            else -> WidgetMono
+            "huge" -> 44.sp
+            "title" -> 20.sp
+            "small", "label" -> 11.sp
+            else -> WIDGET_TEXT_SIZE
         }
     val defaultColor: () -> Color = if (style == "muted" || style == "label") ({ Palette.muted }) else ({ Palette.foreground })
     val color = p.color("color", defaultColor)
+    val rtl = p.inst.program.rtl
     val textStyle =
         TextStyle(
-            fontFamily =
-                when (p.observe("font")?.toString()) {
-                    "sans" -> FontFamily.SansSerif
-                    "serif" -> FontFamily.Serif
-                    "icon" -> NerdSymbols
-                    else -> FontFamily.Monospace
-                },
-            fontSize = p.observe("fontSize")?.num()?.sp ?: base.fontSize,
-            fontWeight = if (p.observe("bold")?.truthy == true) FontWeight.Bold else null,
+            fontFamily = fontFamily(p.observe("font"), p.inst),
+            fontSize = textUnit(p.observe("fontSize")) ?: size,
+            fontWeight = weight(p.observe("fontWeight")) ?: if (p.observe("bold")?.truthy == true) FontWeight.Bold else null,
+            letterSpacing = textUnit(p.observe("letterSpacing")) ?: androidx.compose.ui.unit.TextUnit.Unspecified,
             fontStyle = if (p.observe("italic")?.truthy == true) FontStyle.Italic else null,
             textAlign =
                 when (p.observe("align")?.toString()) {
                     "center" -> TextAlign.Center
-                    "end" -> TextAlign.End
-                    else -> TextAlign.Start
+                    "end" -> if (rtl) TextAlign.Left else TextAlign.End
+                    else -> if (rtl) TextAlign.Right else TextAlign.Start
                 },
+            textDirection = if (rtl) TextDirection.Content else TextDirection.Unspecified,
         )
+    val pieces = p.observe("spans")
+    val maxLines = p.observe("maxLines")?.num()?.toInt()?.coerceAtLeast(1) ?: if (style == "huge" || style == "title") 1 else Int.MAX_VALUE
     BasicText(
-        p.observe("text")?.text().orEmpty(),
-        if (p.has("width") || p.has("weight") || p.has("fill")) mod else mod.fillMaxWidth(),
+        if (pieces != null) spans(pieces, p.inst) else AnnotatedString(p.observe("text")?.text().orEmpty()),
+        if (p.has("width") || p.has("weight") || p.has("fill") || hug) mod else mod.fillMaxWidth(),
         style = textStyle,
-        // Big text stays on one line in narrow tiles instead of breaking mid-word.
-        maxLines = p.observe("maxLines")?.num()?.toInt()?.coerceAtLeast(1) ?: if (style == "huge" || style == "title") 1 else Int.MAX_VALUE,
+        maxLines = maxLines,
+        minLines = p.observe("minLines")?.num()?.toInt()?.coerceIn(1, maxLines) ?: 1,
         overflow = TextOverflow.Ellipsis,
         color = ColorProducer { color() },
     )
 }
 
-/** Fixed-column grid: children fill cells left to right. */
+@Composable
+private fun HoldingPopups(
+    el: WNode.Element,
+    mod: Modifier,
+    env: Env,
+    inst: WidgetInstance,
+    content: @Composable (Modifier, List<WNode>) -> Unit,
+) {
+    val popups = el.children.filter { it is WNode.Element && it.kind == "Popup" }
+    if (popups.isEmpty()) return content(mod, el.children)
+    Box(mod, propagateMinConstraints = true) {
+        content(Modifier, el.children - popups.toSet())
+        Nodes(popups, env, inst, null)
+    }
+}
+
+@Composable
+private fun PopupNode(
+    el: WNode.Element,
+    p: Props,
+    mod: Modifier,
+    env: Env,
+    inst: WidgetInstance,
+) {
+    val above = p.observe("position")?.toString() == "above"
+    val position = remember(above) { NextToAnchor(above) }
+    val framed = p.has("background") || p.has("border")
+    val opened = LocalMenuOpened.current
+    LaunchedEffect(Unit) { opened() }
+    Popup(
+        popupPositionProvider = position,
+        onDismissRequest = { el.handlers["onDismiss"]?.run(env, emptyList()) },
+        properties = PopupProperties(focusable = true),
+    ) {
+        val gap = (p.observe("gap")?.num() ?: 4.0).dp
+        val align =
+            when (p.observe("align")?.toString()) {
+                "center" -> Alignment.CenterHorizontally
+                "end" -> Alignment.End
+                else -> Alignment.Start
+            }
+        // Android lays out a popup's window left to right whatever the widget runs.
+        OwnDirection(inst.program.rtl) {
+            Column(
+                (if (framed) mod else Modifier.frame(2.dp, Palette.accent, Palette.background).then(mod).then(if (p.has("padding")) Modifier else Modifier.padding(4.dp))).holdsKeys(),
+                verticalArrangement = Arrangement.spacedBy(gap),
+                horizontalAlignment = align,
+            ) { Nodes(el.children, env, inst, this) }
+        }
+    }
+}
+
+private class NextToAnchor(
+    val above: Boolean,
+) : PopupPositionProvider {
+    override fun calculatePosition(
+        anchorBounds: IntRect,
+        windowSize: IntSize,
+        layoutDirection: LayoutDirection,
+        popupContentSize: IntSize,
+    ): IntOffset {
+        val h = popupContentSize.height
+        val up = anchorBounds.top - h
+        val down = anchorBounds.bottom
+        val y = if (above) (if (up >= 0 || down + h > windowSize.height) up else down) else (if (down + h <= windowSize.height || up < 0) down else up)
+        return IntOffset(
+            (if (layoutDirection == LayoutDirection.Ltr) anchorBounds.left else anchorBounds.right - popupContentSize.width).coerceAtMost(windowSize.width - popupContentSize.width).coerceAtLeast(0),
+            y.coerceAtMost(windowSize.height - h).coerceAtLeast(0),
+        )
+    }
+}
+
 @Composable
 private fun Grid(
     modifier: Modifier,
@@ -624,7 +1305,7 @@ private fun Grid(
         layout(constraints.maxWidth, height) {
             var y = 0
             rows.forEachIndexed { ri, r ->
-                r.forEachIndexed { ci, pl -> pl.place(ci * (cell + g), y) }
+                r.forEachIndexed { ci, pl -> pl.placeRelative(ci * (cell + g), y) }
                 y += heights[ri] + g
             }
         }

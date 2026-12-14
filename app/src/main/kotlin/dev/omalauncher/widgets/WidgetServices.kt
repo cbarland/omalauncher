@@ -1,44 +1,110 @@
 package dev.omalauncher.widgets
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
-import android.content.BroadcastReceiver
-import android.content.ClipData
-import android.content.ClipboardManager
+import dev.omalauncher.system.clipboardText
+import dev.omalauncher.system.copyText
+import dev.omalauncher.system.registerNotExported
+import dev.omalauncher.system.shareText
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.app.ActivityManager
 import android.hardware.display.DisplayManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.MediaDataSource
+import android.media.MediaPlayer
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.view.Display
+import android.view.HapticFeedbackConstants
+import android.view.View
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.graphics.ImageBitmap
 import dev.omalauncher.BuildConfig
+import android.os.Process
+import android.net.TrafficStats
 import android.os.SystemClock
+import android.os.UserHandle
+import android.os.UserManager
 import android.util.Log
 import android.widget.Toast
-import dev.omalauncher.MainActivity
 import dev.omalauncher.R
+import dev.omalauncher.system.postNotification
 import dev.omalauncher.Runtime
+import dev.omalauncher.linux.Agent
+import dev.omalauncher.linux.LinuxState
+import dev.omalauncher.linux.agentInvocation
 import dev.omalauncher.linux.GuestShell
 import dev.omalauncher.linux.Proot
 import dev.omalauncher.linux.ShellPool
 import dev.omalauncher.linux.ShellResult
+import dev.omalauncher.widgets.runtime.SecretBox
+import kotlin.coroutines.resumeWithException
+import kotlin.coroutines.resume
+import kotlin.concurrent.thread
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.suspendCancellableCoroutine
+import dev.omalauncher.net.WebSocket
+import dev.omalauncher.net.LocalNetwork
+import dev.omalauncher.net.openHttp
+import dev.omalauncher.net.pin
+import dev.omalauncher.system.openUrl
+import dev.omalauncher.system.readUpTo
+import dev.omalauncher.widgets.lang.sha256Hex
+import dev.omalauncher.upgrade.writeAtomically
+import dev.omalauncher.widgets.lang.Builtins
+import dev.omalauncher.widgets.lang.KeyNames
+import dev.omalauncher.widgets.lang.MAX_TEXT
+import dev.omalauncher.widgets.lang.Lst
 import dev.omalauncher.widgets.lang.Null
 import dev.omalauncher.widgets.lang.Num
+import dev.omalauncher.widgets.lang.Col
+import androidx.compose.ui.graphics.toArgb
 import dev.omalauncher.widgets.lang.Obj
+import dev.omalauncher.widgets.lang.Pins
 import dev.omalauncher.widgets.lang.Str
 import dev.omalauncher.widgets.lang.Value
 import dev.omalauncher.widgets.lang.WidgetError
 import dev.omalauncher.widgets.lang.bool
+import dev.omalauncher.apps.androidAppKey
+import dev.omalauncher.apps.launchFlags
+import dev.omalauncher.apps.OfferedShortcut
+import dev.omalauncher.apps.toneOfIconAt32px
+import dev.omalauncher.ui.home.AppHandlers
+import dev.omalauncher.ui.home.ShortcutMenu
+import dev.omalauncher.ui.home.initials
+import dev.omalauncher.ui.home.AppHit
+import dev.omalauncher.ui.EmbeddedBrowser
+import dev.omalauncher.ui.home.act
+import dev.omalauncher.ui.home.actionWords
+import dev.omalauncher.ui.home.kind
+import dev.omalauncher.ui.home.profileKind
+import dev.omalauncher.ui.LauncherStyle
+import dev.omalauncher.ui.settings.SettingsPage
+import dev.omalauncher.ui.home.allApps
+import dev.omalauncher.ui.home.appIconOf
+import dev.omalauncher.ui.home.open
+import dev.omalauncher.ui.home.recentApps
+import dev.omalauncher.widgets.runtime.battery
+import dev.omalauncher.widgets.runtime.AirPods
+import dev.omalauncher.widgets.runtime.Alarm
 import dev.omalauncher.widgets.runtime.Media
+import dev.omalauncher.widgets.runtime.Modes
+import dev.omalauncher.widgets.runtime.Motion
 import dev.omalauncher.widgets.runtime.Notifications
+import dev.omalauncher.widgets.runtime.PhoneCalls
+import dev.omalauncher.widgets.runtime.PhoneSms
 import dev.omalauncher.widgets.runtime.Services
+import dev.omalauncher.widgets.runtime.Sim
 import dev.omalauncher.widgets.runtime.Streams
+import dev.omalauncher.widgets.runtime.SystemPanels
 import dev.omalauncher.widgets.runtime.Volume
 import dev.omalauncher.widgets.runtime.watchFile
 import kotlinx.coroutines.CoroutineScope
@@ -48,47 +114,82 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
-import java.io.InputStream
-import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+import javax.net.ssl.HttpsURLConnection
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import dev.omalauncher.widgets.lang.textOrNull
 
 private const val MAX_HTTP_BYTES = 1 shl 20
+
+private const val MAX_WEBSOCKETS = 8
+
+internal const val HTTP_TOO_BIG = "the response is over 1 MB, more than a widget reads"
+
+private const val MAX_REDIRECTS = 5
+
+private val REDIRECTS = setOf(301, 302, 303, 307, 308)
+
+private const val DRAWER_EVERY_MS = 200L
+
+private const val STRIP_APPS = 20
+
+private const val MAX_OFFERED = 64
+
+private const val MAX_FILE_BYTES = 8 shl 20
+private const val FILE_FRESH_MS = 24 * 3600_000L
+private const val FILE_RETRY_MS = 60_000L
+private const val FILE_CACHE_BYTES = 64L shl 20
 private const val NOTIFY_CHANNEL = "widgets"
 
-/**
- * What widgets can reach: guest commands (in shared shells, never with
- * Android permissions), HTTP, a few Android facts and actions.
- */
 class WidgetServices(
     private val context: Context,
     private val proot: Proot,
     private val runtime: Runtime,
     private val scope: CoroutineScope,
 ) : Services {
-    /** Sources share a few shells, so one slow command doesn't stall the rest. */
     val shells = ShellPool(proot, 3)
 
-    /** Actions get their own shell: a long run(...) never delays widget updates. */
     private val actionShell = GuestShell(proot)
     private val streams = Streams(proot, scope)
 
-    /** What's playing on the phone. */
-    private val media = Media(context)
-    private val notifications = Notifications(context, media)
-    private val volume = Volume(context)
+    val media = Media(context)
+    private val notifications = Notifications(context, media, ::profileKind)
+    val volume = Volume(context)
+    private val alarm = Alarm(context)
+    private val modes = Modes(context)
+    private val sim = Sim(context)
+    private val motion = Motion(context)
+    val airpods = AirPods(context, scope)
+    val calls = PhoneCalls(context, media)
+    val sms = PhoneSms(context)
+    private val panels = SystemPanels(context)
 
-    /** Opens launcher screens ("style" or "themes", "agents", "drawer"); set by the UI. */
     var launcherAction: ((String) -> Unit)? = null
+
+    internal var appHandlers: AppHandlers? = null
+
+    /** View haptics follow the user's touch feedback setting and need no permission. */
+    var view: View? = null
 
     private val recent = HashMap<String, Pair<Long, Deferred<ShellResult>>>()
 
-    /** Identical commands from several widgets within a second run once. */
     override suspend fun cmd(
         command: String,
         timeoutSeconds: Int,
@@ -110,34 +211,62 @@ class WidgetServices(
 
     override fun android(name: String): Value =
         when (name) {
-            "battery" -> battery()
+            "battery" -> battery(context)
+            "power" -> power()
             "device" -> device()
             "system" -> system()
+            "network" -> network()
             "media" -> media.value()
             "notifications" -> notifications.value()
             "volume" -> volume.value()
+            "alarm" -> alarm.value()
+            "modes" -> modes.value()
+            "sim" -> sim.value()
+            "airpods" -> airpods.value()
+            "apps" -> apps()
+            "agents" -> agents()
+            "recent" -> recent()
+            "drawer" -> drawer()
+            "strip" -> strip()
+            "modifiers" -> modifiers()
             else -> throw WidgetError("unknown android source $name")
         }
 
+    private val shared = HashMap<String, Flow<Value>?>()
+
     override fun androidUpdates(name: String): Flow<Value>? =
+        shared.getOrPut(name) { updatesOf(name)?.shareIn(scope, SharingStarted.WhileSubscribed(0, 0), replay = 1) }
+
+    private fun updatesOf(name: String): Flow<Value>? =
         when (name) {
             "media" -> media.updates()
             "notifications" -> notifications.updates()
             "volume" -> volume.updates()
+            "alarm" -> alarm.updates()
+            "modes" -> modes.updates()
+            "sim" -> sim.updates()
+            "motion" -> motion.updates()
+            "location" -> runtime.location.updates()
+            "calendar" -> runtime.calendar.updates()
+            "calls" -> calls.updates()
+            "sms" -> sms.updates()
+            "airpods" -> airpods.updates()
+            "apps" -> snapshotFlow { apps() }.flowOn(Dispatchers.Default)
+            "agents" -> snapshotFlow { agents() }
+            "recent" -> snapshotFlow { recent() }
+            "strip" -> snapshotFlow { strip() }
+            "modifiers" -> snapshotFlow { modifiers() }
+            "drawer" -> runtime.bootstrap.state.map(::linuxWord).distinctUntilChanged().flatMapLatest { snapshotFlow { drawer() } }
+                .conflate()
+                .transform {
+                    emit(it)
+                    delay(DRAWER_EVERY_MS)
+                }
+                .flowOn(Dispatchers.Default)
             "battery" ->
                 callbackFlow {
-                    val receiver =
-                        object : BroadcastReceiver() {
-                            override fun onReceive(
-                                c: Context,
-                                intent: Intent,
-                            ) {
-                                trySend(battery())
-                            }
-                        }
-                    val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
                     // The broadcast is sticky: registering delivers the current state at once.
-                    if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED) else context.registerReceiver(receiver, filter)
+                    val receiver = context.registerNotExported(IntentFilter(Intent.ACTION_BATTERY_CHANGED)) { trySend(battery(context)) }
                     awaitClose { context.unregisterReceiver(receiver) }
                 }.distinctUntilChanged()
             else -> null
@@ -145,19 +274,85 @@ class WidgetServices(
 
     override fun androidImage(src: String) = media.art(src)
 
+    override fun speechUpdates(owner: Any) = runtime.dictation.updates(owner)
+
+    override fun speech(
+        owner: Any,
+        word: String,
+    ) = runtime.dictation.act(owner, word)
+
+    override fun heard(owner: Any) = runtime.dictation.heard(owner)
+
+    private fun profileKind(user: UserHandle): String? =
+        if (user == Process.myUserHandle()) null else profileKind(context.getSystemService(UserManager::class.java).getSerialNumberForUser(user))
+
+    private fun profileKind(profile: Long?): String? = profile?.let { if (runtime.androidApps.cloned(it)) "clone" else "work" }
+
+    private val appsByPackage by derivedStateOf { runtime.androidApps.apps.groupBy { it.component.packageName } }
+
+    override fun appIcon(pkg: String): ImageBitmap? {
+        val apps = runtime.androidApps
+        val copies = appsByPackage[pkg.substringBefore('@')] ?: return null
+        val app =
+            when (pkg.substringAfter('@', "")) {
+                "work" -> copies.firstOrNull { it.work }
+                "clone" -> copies.firstOrNull { it.clone }
+                "" -> copies.firstOrNull { it.profile == null } ?: copies.first()
+                else -> null
+            } ?: return null
+        val key = androidAppKey(app.component, app.profile)
+        return if (LauncherStyle.monochromeIcons) apps.masks[key] else apps.icons[key]
+    }
+
+    override fun launcherIcon(key: String) =
+        offered[key]?.let { (_, s) -> if (LauncherStyle.monochromeIcons) s.mask else s.icon } ?: appIconOf(runtime, key, LauncherStyle.monochromeIcons)
+
+    override fun launcherMask(key: String) = offered[key]?.let { (_, s) -> s.mask } ?: appIconOf(runtime, key, mono = true)
+
+    private val offered = ConcurrentHashMap<String, Pair<ShortcutMenu, OfferedShortcut>>()
+    private var offeredCount = 0
+
+    override fun shortcuts(
+        key: String,
+        done: (Value) -> Unit,
+    ) {
+        val app = (hitOf(key) as? AppHit.Android)?.app
+        val menu = app?.let { appHandlers?.shortcuts?.invoke(it) } ?: return done(Lst(emptyList()))
+        scope.launch {
+            val list = withContext(Dispatchers.IO) { runCatching { menu.load() }.getOrDefault(emptyList()) }
+            if (offered.size > MAX_OFFERED) offered.clear()
+            done(
+                Lst(
+                    list.map { s ->
+                        val k = "x:" + offeredCount++
+                        offered[k] = menu to s
+                        Obj(mapOf("key" to Str(k), "name" to Str(s.label), "icon" to Str("icon:$k")))
+                    },
+                ),
+            )
+        }
+    }
+
     override fun terminal(
         command: String?,
         fontSize: Double?,
     ) = runtime.terminals.create(command, fontSize)
 
-    override fun fileUpdates(path: String) = watchFile(guestFile(path))
+    override fun browser(
+        url: String?,
+        js: Boolean,
+        zoom: Double,
+    ) = EmbeddedBrowser(runtime.terminals, url, js, zoom)
 
-    override fun guestFile(path: String): File {
+    // Resolved again for every read, so a folder swapped for a link out of Linux isn't followed.
+    override fun fileUpdates(path: String) = watchFile { guestFile(path) }
+
+    override fun guestFile(path: String): File? {
         val p = if (path.startsWith("~/")) Proot.GUEST_HOME + "/" + path.removePrefix("~/") else path
-        return proot.hostFile(p)
+        return proot.guestFile(p)
     }
 
-    /** The phone itself, which the guest can't identify: it has no DMI tables, and /system isn't mounted. */
+    /** The guest can't identify the phone: it has no DMI tables, and /system isn't mounted. */
     private fun device(): Value =
         Obj(
             mapOf(
@@ -169,20 +364,32 @@ class WidgetServices(
             ),
         )
 
-    /**
-     * What a fetch shows about the phone, all from Android, so it works without Linux:
-     * kernel, uptime, memory, storage, CPU, display, build, locale and the launcher itself.
-     */
+    /** Some phones don't let apps read the cores' max clock. */
+    private val maxFreq by lazy {
+        (0 until java.lang.Runtime.getRuntime().availableProcessors()).mapNotNull { i ->
+            runCatching { File("/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq").readText().trim().toLong() }.getOrNull()
+        }.maxOrNull()
+    }
+
+    /** Android counts the bytes for every app, with no permission needed; a phone that doesn't keep a counter answers -1. */
+    private fun network(): Value {
+        fun bytes(v: Long) = if (v == TrafficStats.UNSUPPORTED.toLong()) Null else Num(v.toDouble())
+        return Obj(
+            mapOf(
+                "rx" to bytes(TrafficStats.getTotalRxBytes()),
+                "tx" to bytes(TrafficStats.getTotalTxBytes()),
+                "mobileRx" to bytes(TrafficStats.getMobileRxBytes()),
+                "mobileTx" to bytes(TrafficStats.getMobileTxBytes()),
+                "uptime" to Num(SystemClock.elapsedRealtime() / 1000.0),
+            ),
+        )
+    }
+
     private fun system(): Value {
         val memory = ActivityManager.MemoryInfo().also { context.getSystemService(ActivityManager::class.java).getMemoryInfo(it) }
         val data = StatFs(Environment.getDataDirectory().path)
         val display = context.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
         val mode = display?.mode
-        // Max clock per core in kHz; some phones don't let apps read it.
-        val maxFreq =
-            (0 until java.lang.Runtime.getRuntime().availableProcessors()).mapNotNull { i ->
-                runCatching { File("/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq").readText().trim().toLong() }.getOrNull()
-            }.maxOrNull()
         fun num(v: Long) = Num(v.toDouble())
         return Obj(
             mapOf(
@@ -222,73 +429,236 @@ class WidgetServices(
         )
     }
 
-    /** Android hides the battery from the guest (/sys/class/power_supply), so expose it here. */
-    private fun battery(): Value {
-        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        // Some builds report no scale (0); dividing by it would throw inside the battery receiver.
-        val scale = (intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100).takeIf { it > 0 } ?: 100
-        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
-        fun extra(name: String) = intent?.getIntExtra(name, -1)?.takeIf { it >= 0 }
-        val health =
-            when (extra(BatteryManager.EXTRA_HEALTH)) {
-                BatteryManager.BATTERY_HEALTH_GOOD -> "good"
-                BatteryManager.BATTERY_HEALTH_OVERHEAT -> "overheating"
-                BatteryManager.BATTERY_HEALTH_DEAD -> "dead"
-                BatteryManager.BATTERY_HEALTH_OVER_VOLTAGE -> "over voltage"
-                BatteryManager.BATTERY_HEALTH_COLD -> "cold"
-                BatteryManager.BATTERY_HEALTH_UNSPECIFIED_FAILURE -> "failing"
-                else -> null
-            }
-        val plugged =
-            when (extra(BatteryManager.EXTRA_PLUGGED)) {
-                BatteryManager.BATTERY_PLUGGED_AC -> "ac"
-                BatteryManager.BATTERY_PLUGGED_USB -> "usb"
-                BatteryManager.BATTERY_PLUGGED_WIRELESS -> "wireless"
-                BatteryManager.BATTERY_PLUGGED_DOCK -> "dock"
-                else -> null
-            }
+    private fun apps(): Value =
+        Lst(
+            runtime.androidApps.apps.take(Builtins.MAX_LIST).map { app ->
+                val kind = profileKind(app.profile)
+                val usage = "a:" + app.key
+                Obj(
+                    mapOf(
+                        "key" to Str(app.key),
+                        "name" to Str(app.label),
+                        "package" to Str(app.component.packageName),
+                        "component" to Str(app.component.flattenToShortString()),
+                        "profile" to (kind?.let(::Str) ?: Null),
+                        "system" to bool(app.system),
+                        "icon" to Str("app:${app.component.packageName}${kind?.let { "@$it" } ?: ""}"),
+                        "score" to Num(Math.round(runtime.usage.score(usage) * 10.0) / 10.0),
+                        "last" to (runtime.usage.last(usage)?.let { Num((it / 1000).toDouble()) } ?: Null),
+                    ),
+                )
+            },
+        )
+
+    private fun agents(): Value {
+        fun agent(a: Agent): Value {
+            // The drawer entry AgentStore.managed() writes for it.
+            val key = "l:agent-${a.bin}"
+            return Obj(
+                mapOf(
+                    "bin" to Str(a.bin),
+                    "name" to Str(a.name),
+                    "description" to Str(context.getString(a.description)),
+                    "command" to Str(a.command),
+                    "key" to Str(key),
+                    "icon" to Str("icon:$key"),
+                ),
+            )
+        }
+        val store = runtime.agents
+        return Obj(mapOf("default" to (store.default?.let(::agent) ?: Null), "installed" to Lst(store.installed.map(::agent))))
+    }
+
+    private fun recent(): Value =
+        Lst(
+            recentApps(runtime, Builtins.MAX_LIST).map { hit ->
+                Obj(
+                    mapOf(
+                        "key" to Str(hit.key),
+                        "kind" to Str(hit.kind),
+                        "name" to Str(hit.label),
+                        "icon" to Str("icon:" + hit.key),
+                        "score" to Num(Math.round(runtime.usage.score(hit.key) * 10.0) / 10.0),
+                        "last" to (runtime.usage.last(hit.key)?.let { Num((it / 1000).toDouble()) } ?: Null),
+                    ),
+                )
+            },
+        )
+
+    /** The package manager took long enough per app for [voice] to freeze home: it's asked once for the whole list. */
+    private fun appValue(
+        hit: AppHit,
+        voice: Boolean,
+    ): Value {
+        val dot = hit.hasDot
+        val tone = appIconOf(runtime, hit.key, false)?.let(::toneOfIconAt32px)
         return Obj(
             mapOf(
-                "level" to Num(if (level >= 0) (level * 100 / scale).toDouble() else 0.0),
-                "charging" to bool(charging),
-                "status" to Str(if (charging) "charging" else "on battery"),
-                // Reported in tenths of a degree and in millivolts.
-                "temp" to (extra(BatteryManager.EXTRA_TEMPERATURE)?.let { Num(it / 10.0) } ?: Null),
-                "voltage" to (extra(BatteryManager.EXTRA_VOLTAGE)?.let { Num(it / 1000.0) } ?: Null),
-                "health" to (health?.let(::Str) ?: Null),
-                "plugged" to (plugged?.let(::Str) ?: Null),
-                "technology" to (intent?.getStringExtra(BatteryManager.EXTRA_TECHNOLOGY)?.takeIf { it.isNotBlank() }?.let(::Str) ?: Null),
-                "cycles" to ((if (Build.VERSION.SDK_INT >= 34) extra(BatteryManager.EXTRA_CYCLE_COUNT) else null)?.let { Num(it.toDouble()) } ?: Null),
+                "key" to Str(hit.key),
+                "kind" to Str(hit.kind),
+                "name" to Str(hit.label),
+                "label" to Str(if (dot) context.getString(R.string.home_app_has_notifications, hit.spoken) else hit.spoken),
+                "dot" to bool(dot),
+                "icon" to Str("icon:" + hit.key),
+                "mask" to Str("mask:" + hit.key),
+                "profile" to (hit.profileKind?.let(::Str) ?: Null),
+                "alias" to (hit.alias?.let(::Str) ?: Null),
+                "paused" to bool(hit.paused(runtime)),
+                "hasIcon" to bool(appIconOf(runtime, hit.key, LauncherStyle.monochromeIcons) != null),
+                "initials" to Str(initials(hit.label)),
+                "actions" to Lst(hit.actionWords(voice = voice).map(::Str)),
+                "score" to Num(Math.round(runtime.usage.score(hit.key) * 10.0) / 10.0),
+                "last" to (runtime.usage.last(hit.key)?.let { Num((it / 1000).toDouble()) } ?: Null),
+                "color" to (tone?.let { Col(null, it.argb) } ?: Null),
+                "hue" to (tone?.hue?.let(::Num) ?: Null),
+                "light" to (tone?.let { Num(Math.round(it.light * 100) / 100.0) } ?: Null),
             ),
         )
     }
 
-    /** Runs a widget action: terminal, app, run, url, launcher, media, volume, notification, ... */
+    private fun strip(): Value {
+        val apps = if (runtime.appsListed) recentApps(runtime, STRIP_APPS) else emptyList()
+        val voice = runtime.voice.canTalk
+        return Obj(
+            mapOf(
+                "apps" to Lst(apps.map { appValue(it, voice) }),
+                "vertical" to bool(runtime.widgets.stripVertical),
+                "monochrome" to bool(LauncherStyle.monochromeIcons),
+                "bare" to bool(LauncherStyle.bareAppIcons),
+                "border" to Col(null, LauncherStyle.tileBorder.toArgb()),
+            ),
+        )
+    }
+
+    private fun drawer(): Value {
+        val apps = runtime.androidApps
+        val hits =
+            runtime.widgets.apps().sortedBy { it.name.lowercase() }.map { AppHit.Owl(it) } + runtime.linuxApps.apps.map { AppHit.Linux(it) } +
+                apps.shortcuts.filter { !it.work }.map { AppHit.Shortcut(it) } + apps.apps.filter { !it.work }.map { AppHit.Android(it) } +
+                apps.shortcuts.filter { it.work }.map { AppHit.Shortcut(it) } + apps.apps.filter { it.work }.map { AppHit.Android(it) }
+        val voice = runtime.voice.canTalk
+        val list = hits.take(Builtins.MAX_LIST).map { appValue(it, voice) }
+        val work = if (apps.workProfiles.isEmpty()) Null else Obj(mapOf("paused" to bool(apps.workProfiles.any { apps.paused(it) })))
+        return Obj(mapOf("apps" to Lst(list), "linux" to Str(linuxWord(runtime.bootstrap.state.value)), "monochrome" to bool(LauncherStyle.monochromeIcons), "work" to work, "updates" to Num((runtime.updates.pending?.count ?: 0).toDouble())))
+    }
+
+    /** Android sends no broadcast when the battery's current changes, and phones disagree on its units and sign. */
+    private fun power(): Value {
+        val manager = context.getSystemService(BatteryManager::class.java)
+        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING
+        val onBattery = (intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) == 0
+        // Integer.MIN_VALUE where the phone doesn't say.
+        fun property(id: Int) = manager?.getIntProperty(id)?.takeIf { it != Int.MIN_VALUE }
+        // Most phones report µA and µAh, some (OnePlus) mA and mAh: with the screen on a phone draws over 20 mA, and a
+        // battery holds more than 20 mAh until it's all but empty, so a smaller number is already in milli.
+        fun milli(v: Int) = if (abs(v) < 20_000) v.toDouble() else v / 1000.0
+        // Into the battery is positive. Some phones say it the other way round, which the direction it must flow shows.
+        fun current(id: Int) =
+            property(id)?.let(::milli)?.let { if ((charging && it < 0) || (onBattery && it > 0)) -it else it }?.roundToInt()
+        val now = current(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+        val voltage = intent?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1)?.takeIf { it > 0 }?.let { it / 1000.0 }
+        // Hidden extras most phones fill in while plugged in, in µA and µV, and 0 otherwise.
+        fun charger(name: String) = intent?.getIntExtra(name, 0)?.takeIf { it > 0 && !onBattery }
+        val chargeTime = manager?.computeChargeTimeRemaining()?.takeIf { it >= 0 }
+        fun num(v: Number?) = v?.let { Num(it.toDouble()) } ?: Null
+        return Obj(
+            mapOf(
+                "current" to num(now),
+                "currentAvg" to num(current(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)),
+                "watts" to num(if (now != null && voltage != null) Math.round(now * voltage / 10.0) / 100.0 else null),
+                "charge" to num(property(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)?.takeIf { it > 0 }?.let(::milli)?.roundToInt()),
+                "chargeTime" to num(chargeTime?.let { it / 1000 }),
+                "maxCurrent" to num(charger("max_charging_current")?.let { (it / 1000.0).roundToInt() }),
+                "maxVoltage" to num(charger("max_charging_voltage")?.let { Math.round(it / 100_000.0) / 10.0 }),
+            ),
+        )
+    }
+
+    private fun modifiers(): Value = Obj(runtime.keyboard.latches.mapValues { (_, m) -> Str(m.latch.name.lowercase()) })
+
     override fun act(
         name: String,
         args: List<Value>,
         done: () -> Unit,
     ) {
-        // A value still loading (…) would otherwise open, copy or run the text "null".
         if (args.firstOrNull() == Null) return
         val arg = args.firstOrNull()?.toString().orEmpty()
         if (name == "run") return run(arg) { done() }
         when (name) {
-            // Named after the command (btop, dua, ...) unless the widget passes a name.
-            "terminal" -> runtime.terminal("$arg; exec bash", args.getOrNull(1)?.toString() ?: arg.substringBefore(' '))
-            "app" -> runtime.launch(arg)
-            "url" -> context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(arg)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            "launcher" -> launcherAction?.invoke(arg)
-            "media" -> media.control(arg)
-            "volume" -> volume.control(args[0])
-            "notification" -> args.getOrNull(1)?.takeIf { it != Null }?.let { notifications.control(arg, it.toString()) }
-            "androidApp" -> context.packageManager.getLaunchIntentForPackage(arg)?.let { context.startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-            "copy" -> copy(arg)
-            "notify" -> notify(arg, args.getOrNull(1)?.takeIf { it != Null }?.toString())
+            "pressKey" -> return KeyNames.combo(arg)?.let { runtime.keyboard.flush(); runtime.keyboard.press(it) } ?: Unit
+            "typeText" -> return runtime.keyboard.run { flush(); type(arg) }
+            "latch" -> return runtime.keyboard.latch(arg, args.getOrNull(1).textOrNull())
+            "pickImages" -> return runtime.keyboard.pickImages()
+            "location" -> return runtime.location.request()
+            "calendar" ->
+                return when {
+                    arg == "request" -> runtime.calendar.request()
+                    args.getOrNull(1) == Null -> Unit
+                    else -> runtime.calendar.open(args.getOrNull(1))
+                }
+            "calls" -> {
+                if (args.getOrNull(1) == Null) return
+                return when (arg) {
+                    "request" -> calls.request()
+                    "call" -> calls.call(args.getOrNull(1))
+                    "open" -> calls.open(args.getOrNull(1))
+                    "contact" -> calls.contact(args.getOrNull(1))
+                    "delete" -> calls.delete(args.getOrNull(1))
+                    "undo" -> calls.undo()
+                    else -> Unit
+                }
+            }
+            "sms" -> {
+                if (args.getOrNull(1) == Null) return
+                return when (arg) {
+                    "request" -> sms.request()
+                    "send" -> sms.send(args.getOrNull(1), args.getOrNull(2))
+                    "open" -> sms.open(args.getOrNull(1))
+                    else -> Unit
+                }
+            }
         }
-        // Anything the action changed should show up without waiting for the next interval.
+        when (name) {
+            "terminal" -> runtime.terminal("$arg; exec bash", args.getOrNull(1)?.toString() ?: arg.substringBefore(' '))
+            "app" -> runtime.launchApp(arg)
+            "url" -> if (!context.openUrl(arg)) Toast.makeText(context, context.getString(R.string.widgets_no_app_opens, arg), Toast.LENGTH_SHORT).show()
+            "launcher" -> launcherAction?.invoke(arg)
+            "media" -> media.control(arg, args.getOrNull(1))
+            "volume" -> volume.control(args[0], args.getOrNull(1).textOrNull())
+            "notification" -> notifications.control(arg, args.getOrNull(1).textOrNull(), args.getOrNull(2))
+            "settings" -> panels.open(arg, media.playingPackage())
+            "androidApp" -> openAndroidApp(arg)
+            "copy" -> copy(arg)
+            "notify" -> notify(arg, args.getOrNull(1).textOrNull())
+            "torch" -> modes.torch(args[0])
+            "airpods" -> airpods.control(arg, args.getOrNull(1))
+            // Notification access lets the launcher switch it; without it, the setting that grants it. Granted but not
+            // bound yet: Android's own DND setting this time, while the listener binds again for the next tap.
+            "dnd" ->
+                when {
+                    !media.granted -> media.openAccessSettings()
+                    !modes.dnd(args[0]) { panels.open("dnd") } -> {
+                        media.reconnect()
+                        panels.open("dnd")
+                    }
+                }
+            "share" -> share(arg)
+            // Android's own touch feedback effects, so the user's setting still decides.
+            "haptic" ->
+                view?.performHapticFeedback(
+                    when (args.firstOrNull().textOrNull()) {
+                        "light" -> HapticFeedbackConstants.CLOCK_TICK
+                        "strong" -> HapticFeedbackConstants.LONG_PRESS
+                        else -> HapticFeedbackConstants.VIRTUAL_KEY
+                    },
+                )
+            "open" -> openApp(arg)
+            "ask" -> ask(arg, args.getOrNull(1).textOrNull())
+            "appAction" -> args.getOrNull(1).textOrNull()?.let { appAction(arg, it) }
+            "workApps" -> workApps(arg)
+        }
         scope.launch {
             delay(500)
             done()
@@ -307,72 +677,357 @@ class WidgetServices(
         url: String,
         headers: Map<String, String>,
         timeoutSeconds: Int,
+        body: ByteArray?,
+        method: String,
+        pin: String?,
     ): ShellResult =
         withContext(Dispatchers.IO) {
             if (!url.startsWith("https://") && !url.startsWith("http://")) return@withContext ShellResult("", "not an http(s) URL: $url", -1)
-            try {
-                val connection = URL(url).openConnection() as HttpURLConnection
-                try {
-                    connection.connectTimeout = timeoutSeconds * 1000
-                    connection.readTimeout = timeoutSeconds * 1000
-                    connection.setRequestProperty("User-Agent", "omalauncher-widgets")
-                    headers.forEach { (k, v) -> connection.setRequestProperty(k, v) }
-                    val code = connection.responseCode
-                    val stream = if (code >= 400) connection.errorStream else connection.inputStream
-                    // Widgets show a few values; a runaway response mustn't fill memory.
-                    val body = stream?.use { String(readAtMost(it, MAX_HTTP_BYTES), Charsets.UTF_8) }.orEmpty()
-                    if (code in 200..299) ShellResult(body.trimEnd(), "", code) else ShellResult(body.trimEnd(), connection.responseMessage.orEmpty(), code)
-                } finally {
-                    connection.disconnect()
+            val pinned =
+                pin?.let {
+                    if (!url.startsWith("https://")) return@withContext ShellResult("", "pin: needs an https:// URL: $url", -1)
+                    Pins.normalize(it) ?: return@withContext ShellResult("", "pin: isn't a SHA-256 (64 hex digits): $it", -1)
                 }
+            try {
+                var target = URL(url)
+                var sendMethod = if (body != null) method else "GET"
+                var sendBody = body
+                // Followed here rather than by HttpURLConnection, which would take the widget's headers (an API key, a
+                // secret) along to whatever server a redirect names: they go only to the server the widget wrote out.
+                repeat(MAX_REDIRECTS + 1) {
+                    val connection = openHttp(target.toString(), timeoutSeconds * 1000, timeoutSeconds * 1000)
+                    try {
+                        connection.instanceFollowRedirects = false
+                        if (pinned != null) (connection as HttpsURLConnection).pin(pinned)
+                        connection.setRequestProperty("User-Agent", "omalauncher-widgets")
+                        if (origin(target) == origin(URL(url))) headers.forEach { (k, v) -> connection.setRequestProperty(k, v) }
+                        connection.requestMethod = sendMethod
+                        // A DELETE usually has no body, and some servers refuse one.
+                        if (sendBody != null && (sendMethod != "DELETE" || sendBody.isNotEmpty())) {
+                            connection.doOutput = true
+                            connection.setFixedLengthStreamingMode(sendBody.size)
+                            connection.outputStream.use { it.write(sendBody) }
+                        }
+                        val code = connection.responseCode
+                        val location = connection.getHeaderField("Location")
+                        if (code in REDIRECTS && location != null) {
+                            // The pin is for this one server; wherever else it points isn't known to be it.
+                            if (pinned != null) return@withContext ShellResult("", "a pinned request was redirected (to $location), not followed", -1)
+                            val next = redirect(code, target, URL(target, location), sendMethod, sendBody)
+                            target = next.url
+                            sendMethod = next.method
+                            sendBody = next.body
+                            return@repeat
+                        }
+                        val stream = if (code >= 400) connection.errorStream else connection.inputStream
+                        val bytes = stream?.use { it.readUpTo(MAX_HTTP_BYTES + 1) } ?: ByteArray(0)
+                        if (bytes.size > MAX_HTTP_BYTES) return@withContext ShellResult("", HTTP_TOO_BIG, -1)
+                        val text = String(bytes, Charsets.UTF_8)
+                        return@withContext if (code in 200..299) ShellResult(text.trimEnd(), "", code) else ShellResult(text.trimEnd(), connection.responseMessage.orEmpty(), code)
+                    } finally {
+                        connection.disconnect()
+                    }
+                }
+                ShellResult("", "too many redirects", -1)
             } catch (e: IOException) {
-                ShellResult("", e.message ?: e.toString(), -1)
+                ShellResult("", listOfNotNull(e.message ?: e.toString(), LocalNetwork.hint(context, url)).joinToString("; "), -1)
+            } catch (e: IllegalArgumentException) {
+                // A header Android won't send: an empty name, a line break or a control character in one.
+                ShellResult("", "a header can't be sent: ${e.message ?: e}", -1)
             }
         }
 
-    private fun copy(text: String) {
-        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("widget", text))
-        // Android 13+ confirms copies itself.
-        if (Build.VERSION.SDK_INT < 33) Toast.makeText(context, "copied", Toast.LENGTH_SHORT).show()
+
+    override suspend fun webSocket(
+        url: String,
+        headers: Map<String, String>,
+        pin: String?,
+        opened: ((String) -> Boolean) -> Unit,
+        onText: (String) -> Unit,
+        onBinary: () -> Unit,
+    ) {
+        val pinned = pin?.let { Pins.normalize(it) ?: throw IOException("pin: isn't a SHA-256 (64 hex digits): $it") }
+        if (webSockets.incrementAndGet() > MAX_WEBSOCKETS) {
+            webSockets.decrementAndGet()
+            throw IOException("over $MAX_WEBSOCKETS WebSockets are open at once on the pages around this one")
+        }
+        try {
+            connectWebSocket(url, headers, pinned, opened, onText, onBinary)
+        } catch (e: IOException) {
+            throw withContext(Dispatchers.IO) { LocalNetwork.hint(context, url) }?.let { IOException("${e.message}; $it", e) } ?: e
+        } finally {
+            webSockets.decrementAndGet()
+        }
     }
 
-    private var notificationId = 1000
+    private val webSockets = AtomicInteger()
 
-    /** notify(title, text): an Android notification that opens the home screen. Needs the notification permission. */
+    private suspend fun connectWebSocket(
+        url: String,
+        headers: Map<String, String>,
+        pinned: String?,
+        opened: ((String) -> Boolean) -> Unit,
+        onText: (String) -> Unit,
+        onBinary: () -> Unit,
+    ) {
+        val socket = AtomicReference<WebSocket?>()
+        val gone = AtomicBoolean()
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                gone.set(true)
+                socket.get()?.close(1001)
+            }
+            thread(name = "owl-ws", isDaemon = true) {
+                try {
+                    val ws = WebSocket.connect(url, headers, pinned)
+                    socket.set(ws)
+                    if (gone.get()) return@thread ws.cancel()
+                    // Handlers send on the main thread; WebSocket writes on a thread of its own.
+                    opened(ws::send)
+                    val closed = ws.listen(onText) { onBinary() }
+                    // Going away (a server restarting) or no code is how a connection ends; anything else says why.
+                    if (closed.code !in setOf(1000, 1001, 1005)) {
+                        throw IOException("the server closed it with ${closed.code}" + closed.reason.ifEmpty { null }?.let { ": $it" }.orEmpty())
+                    }
+                    cont.resume(Unit)
+                } catch (e: Exception) {
+                    cont.resumeWithException(e as? IOException ?: IOException(e.message ?: e.toString(), e))
+                }
+            }
+        }
+    }
+
+    override fun seal(plain: ByteArray) = SecretBox.seal(plain)
+
+    override fun unseal(sealed: ByteArray) = SecretBox.unseal(sealed)
+
+    private val fileCache by lazy { File(context.cacheDir, "owl-files") }
+
+    private val fileLocks = ConcurrentHashMap<String, Mutex>()
+
+    private val fileFailed = ConcurrentHashMap<String, Long>()
+
+    override suspend fun remoteFile(url: String): File? {
+        if (!url.startsWith("https://")) return null
+        return fileLocks.getOrPut(url) { Mutex() }.withLock {
+            withContext(Dispatchers.IO) {
+                val file = File(fileCache, sha256Hex(url.toByteArray()))
+                val kept = file.takeIf { it.isFile }
+                if (kept != null && System.currentTimeMillis() - kept.lastModified() < FILE_FRESH_MS) return@withContext kept
+                val failed = fileFailed[url]
+                if (failed != null && SystemClock.elapsedRealtime() - failed < FILE_RETRY_MS) return@withContext kept
+                val bytes = runCatching { download(url) }.getOrNull()
+                if (bytes == null) {
+                    fileFailed[url] = SystemClock.elapsedRealtime()
+                    return@withContext kept
+                }
+                fileFailed.remove(url)
+                runCatching {
+                    writeAtomically(file, bytes)
+                    pruneFiles()
+                    file
+                }.getOrNull()
+            }
+        }
+    }
+
+    private fun download(url: String): ByteArray? {
+        val connection = openHttp(url, readTimeout = 20_000)
+        try {
+            connection.setRequestProperty("User-Agent", "omalauncher-widgets")
+            if (connection.responseCode !in 200..299) return null
+            return connection.inputStream.use { it.readUpTo(MAX_FILE_BYTES + 1) }.takeIf { it.size <= MAX_FILE_BYTES }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun pruneFiles() {
+        val files = fileCache.listFiles()?.filter { it.isFile }?.sortedBy { it.lastModified() } ?: return
+        var total = files.sumOf { it.length() }
+        for (f in files) {
+            if (total <= FILE_CACHE_BYTES) break
+            total -= f.length()
+            f.delete()
+        }
+    }
+
+    private val players = HashMap<Any, MediaPlayer>()
+
+    /** Spoken or played like media: it follows the media volume, and other audio ducks under it. */
+    private val soundAttributes by lazy {
+        AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+    }
+    private val soundFocus by lazy {
+        AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK).setAudioAttributes(soundAttributes).build()
+    }
+
+    override fun sound(
+        owner: Any,
+        file: File?,
+        bytes: ByteArray?,
+        failed: (String) -> Unit,
+    ) {
+        scope.launch(Dispatchers.Main) {
+            val audio = context.getSystemService(AudioManager::class.java)
+            fun release(p: MediaPlayer) {
+                if (players[owner] === p) players.remove(owner)
+                p.release()
+                if (players.isEmpty()) audio.abandonAudioFocusRequest(soundFocus)
+            }
+            players[owner]?.let(::release)
+            if (file == null && bytes == null) return@launch
+            val p = MediaPlayer()
+            try {
+                p.setAudioAttributes(soundAttributes)
+                if (file != null) p.setDataSource(file.path) else p.setDataSource(BytesSource(bytes!!))
+                p.setOnPreparedListener {
+                    if (players[owner] !== it) return@setOnPreparedListener
+                    audio.requestAudioFocus(soundFocus)
+                    it.start()
+                }
+                p.setOnCompletionListener(::release)
+                p.setOnErrorListener { mp, what, _ ->
+                    failed("not a sound Android can play (error $what)")
+                    release(mp)
+                    true
+                }
+                players[owner] = p
+                p.prepareAsync()
+            } catch (e: Exception) {
+                failed(e.message ?: e.toString())
+                release(p)
+            }
+        }
+    }
+
+    private fun openAndroidApp(arg: String) {
+        val apps = runtime.androidApps
+        val app = apps.apps.firstOrNull { it.key == arg } ?: apps.apps.firstOrNull { it.component.packageName == arg && it.profile == null }
+        if (app != null) {
+            runtime.usage.record("a:" + app.key)
+            apps.open(app)
+            return
+        }
+        context.packageManager.getLaunchIntentForPackage(arg)?.let { context.startActivity(it.addFlags(launchFlags(LauncherStyle.appAnimation)), apps.openAnimation.options(LauncherStyle.appAnimation)) }
+    }
+
+    private fun openApp(key: String) {
+        offered[key]?.let { (menu, s) -> return menu.open(s) }
+        val hit = hitOf(key) ?: return
+        appHandlers?.launch?.invoke(hit) ?: hit.open(runtime)
+    }
+
+    private fun appAction(
+        word: String,
+        key: String,
+    ) {
+        val handlers = appHandlers ?: return
+        offered[key]?.let { (menu, s) ->
+            if (word == "pin") menu.pin(s)
+            return
+        }
+        hitOf(key)?.act(word, handlers)
+    }
+
+    private fun linuxWord(state: LinuxState) =
+        when (state) {
+            LinuxState.Installed -> "installed"
+            is LinuxState.Installing -> "installing"
+            else -> "missing"
+        }
+
+    private fun hitOf(key: String): AppHit? {
+        val apps = allApps(runtime)
+        return apps.firstOrNull { it.key == key } ?: apps.firstOrNull { it.key == "a:$key" }
+    }
+
+    private fun workApps(word: String) {
+        val apps = runtime.androidApps
+        if (apps.workProfiles.isEmpty()) return
+        apps.pauseWork(
+            when (word) {
+                "pause" -> true
+                "resume" -> false
+                else -> apps.workProfiles.none { apps.paused(it) }
+            },
+        )
+    }
+
+    private fun ask(
+        prompt: String,
+        bin: String?,
+    ) {
+        val p = prompt.trim()
+        if (p.isEmpty()) return
+        val agents = runtime.agents
+        val agent = bin?.let { b -> agents.installed.firstOrNull { it.bin == b } } ?: agents.default
+        if (agent == null) return launcherAction?.invoke("agents") ?: runtime.openSettings(SettingsPage.Agents)
+        runtime.terminal("${agentInvocation(agent.bin, p)}; exec bash", agent.name, agent)
+    }
+
+    override fun clipboardText(): String = context.clipboardText(MAX_TEXT)
+
+    private fun copy(text: String) {
+        context.copyText("widget", text)
+        // Android 13+ confirms copies itself.
+        if (Build.VERSION.SDK_INT < 33) Toast.makeText(context, R.string.widgets_copied, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun share(text: String) {
+        context.shareText(text)
+    }
+
     private fun notify(
         title: String,
         text: String?,
     ) {
-        val nm = context.getSystemService(NotificationManager::class.java)
-        if (!nm.areNotificationsEnabled()) {
+        if (!context.postNotification(NOTIFY_CHANNEL, context.getString(R.string.widgets_notify_channel), title, text)) {
             Log.w("widgets", "notify: notifications are off for the launcher")
-            return
         }
-        nm.createNotificationChannel(NotificationChannel(NOTIFY_CHANNEL, "Widgets", NotificationManager.IMPORTANCE_DEFAULT))
-        val open = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val n =
-            Notification
-                .Builder(context, NOTIFY_CHANNEL)
-                .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle(title)
-                .setContentText(text)
-                .setContentIntent(open)
-                .setAutoCancel(true)
-                .build()
-        nm.notify(notificationId++, n)
     }
 }
 
-private fun readAtMost(
-    input: InputStream,
-    limit: Int,
-): ByteArray {
-    val out = java.io.ByteArrayOutputStream()
-    val buf = ByteArray(8192)
-    while (out.size() < limit) {
-        val n = input.read(buf, 0, minOf(buf.size, limit - out.size()))
-        if (n < 0) break
-        out.write(buf, 0, n)
+internal class Redirect(
+    val url: URL,
+    val method: String,
+    val body: ByteArray?,
+)
+
+/** A redirect that keeps these keeps the widget's headers. */
+internal fun origin(u: URL) = Triple(u.protocol, u.host.lowercase(), if (u.port == -1) u.defaultPort else u.port)
+
+/** As browsers do: 303 asks for a GET, as 301 and 302 do for a POST; the others send the same again. */
+internal fun redirect(
+    code: Int,
+    from: URL,
+    to: URL,
+    method: String,
+    body: ByteArray?,
+): Redirect {
+    if (to.protocol != "https" && to.protocol != "http") throw IOException("redirected to a URL that isn't http(s), not followed")
+    if (from.protocol == "https" && to.protocol == "http") throw IOException("redirected from https to http (${to.host}), not followed")
+    if (code == 303 || (code == 301 || code == 302) && method == "POST") return Redirect(to, "GET", null)
+    if (body != null && body.isNotEmpty() && origin(to) != origin(from)) throw IOException("redirected to another server (${to.host}), which would get the request's body: not followed")
+    return Redirect(to, method, body)
+}
+
+private class BytesSource(
+    private val bytes: ByteArray,
+) : MediaDataSource() {
+    override fun getSize() = bytes.size.toLong()
+
+    override fun readAt(
+        position: Long,
+        buffer: ByteArray,
+        offset: Int,
+        size: Int,
+    ): Int {
+        if (position >= bytes.size) return -1
+        val n = minOf(size, bytes.size - position.toInt())
+        System.arraycopy(bytes, position.toInt(), buffer, offset, n)
+        return n
     }
-    return out.toByteArray()
+
+    override fun close() {}
 }

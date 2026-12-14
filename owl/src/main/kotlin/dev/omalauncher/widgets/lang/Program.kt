@@ -1,10 +1,5 @@
 package dev.omalauncher.widgets.lang
 
-/**
- * What a running widget provides to compiled code: its global slots (sources,
- * state, lets), theme colors, the animation clock and actions. Implemented by
- * the runtime; tests use a plain map.
- */
 interface Host {
     fun read(slot: Int): Value
 
@@ -13,16 +8,13 @@ interface Host {
         value: Value,
     )
 
-    /** ARGB of a theme color, for built-ins that need real colors (mix, alpha). */
     fun theme(name: String): Int?
 
     /** Seconds since the widget started animating; only drawing code should read this. */
     fun time(): Double
 
-    /**
-     * The tile's size: cols and rows in grid cells, tileWidth and tileHeight in dp; null until it's laid out.
-     * Also screenWidth and screenHeight (its screen's size), and linux: whether Linux is installed and running.
-     */
+    fun handle(statements: () -> Unit) = statements()
+
     fun tile(name: String): Value = Null
 
     fun act(
@@ -30,32 +22,80 @@ interface Host {
         args: List<Value>,
     )
 
-    /** `x = run("...")` in a handler: runs [command] and writes its output to [slot] when it finishes. */
     fun runInto(
         command: String,
         slot: Int,
     ) {}
 
+    fun shortcutsInto(
+        key: String,
+        slot: Int,
+    ) {}
+
+    fun pasteInto(slot: Int) {}
+
+    fun post(
+        url: String,
+        body: Value,
+        headers: Map<String, String>,
+        slot: Int?,
+        method: String,
+        pin: String?,
+    ) {}
+
+    fun send(
+        slot: Int,
+        message: Value,
+    ) {}
+
     val budget: Budget
 
-    /** A problem at run time, shown to the widget's author; never thrown. */
     fun report(message: String) {}
 }
 
-/** Caps the work of one evaluation, so a widget can't freeze the launcher with nested maps over big lists. */
 class Budget(
     private val limit: Int = 200_000,
+    /** Each match gives up after half a second, but a map of them held the main thread past Android's five-second ANR. */
+    private val regexNanos: Long = 1_000_000_000L,
 ) {
     private var steps = 0
-    private var depth = 0
+    private val depthOnThread = ThreadLocal.withInitial { IntArray(1) }
+    private var regexLeft = 0L
+
+    private fun start(): IntArray {
+        val depth = depthOnThread.get()
+        if (depth[0]++ == 0) {
+            steps = 0
+            regexLeft = regexNanos
+        }
+        return depth
+    }
 
     fun <T> run(block: () -> T): T {
-        if (depth++ == 0) steps = 0
+        val depth = start()
         try {
             return block()
         } finally {
-            depth--
+            depth[0]--
         }
+    }
+
+    fun eval(
+        ev: Ev,
+        env: Env,
+    ): Value {
+        val depth = start()
+        try {
+            return ev(env)
+        } finally {
+            depth[0]--
+        }
+    }
+
+    fun regexLeft(): Long = if (depthOnThread.get()[0] == 0) Long.MAX_VALUE else regexLeft
+
+    fun regexSpent(nanos: Long) {
+        if (depthOnThread.get()[0] > 0) regexLeft -= nanos
     }
 
     fun tick(n: Int = 1) {
@@ -64,15 +104,9 @@ class Budget(
     }
 }
 
-/** A frame of local variables; lookups are resolved to (depth, index) at compile time. */
 class Env(
     val host: Host,
     val parent: Env?,
-    /**
-     * Each slot is a [Value]; or a `() -> Value`, called on every read (in
-     * composition, where it reads derived states); or an [Ev] evaluated in
-     * this frame on first read and kept, like a Canvas's lets once per draw.
-     */
     val slots: Array<out Any?>,
 ) {
     fun local(
@@ -83,7 +117,6 @@ class Env(
         repeat(depth) { e = e.parent!! }
         return when (val s = e.slots[index]) {
             is Value -> s
-            // Only frames from lets() hold an Ev, and their array is an Array<Any?>.
             is Ev -> s(e).also { @Suppress("UNCHECKED_CAST") (e.slots as Array<Any?>)[index] = it }
             else -> @Suppress("UNCHECKED_CAST") (s as () -> Value)()
         }
@@ -93,7 +126,6 @@ class Env(
 
     fun childLazy(slots: Array<() -> Value>) = Env(host, this, slots)
 
-    /** A frame of [values], each evaluated in it on first read and then kept; see [slots]. */
     fun lets(values: List<Ev>) = Env(host, this, Array<Any?>(values.size) { values[it] })
 
     companion object {
@@ -103,24 +135,19 @@ class Env(
     }
 }
 
-/** A compiled expression. [const] is set when it doesn't depend on anything, so the renderer can skip tracking it. */
 class Ev internal constructor(
     val const: Value?,
     private val f: (Env) -> Value,
-    /**
-     * Arithmetic on plain doubles, without a Num for every step. Gives the
-     * number [invoke] would, or NaN: an input wasn't a number (null, text, a
-     * list) or the result is NaN, and the caller evaluates the general way
-     * instead. NaN rather than an exception, which would cost more than the
-     * boxing saved in a Canvas that draws a value still loading every frame.
-     */
     internal val fast: Fast?,
+    private val slow: Ev? = null,
 ) {
     constructor(const: Value?, f: (Env) -> Value) : this(const, f, null)
 
+    var items: List<Ev>? = null
+        internal set
+
     operator fun invoke(env: Env): Value = const ?: f(env)
 
-    /** The value as a number, as [Value.num] gives it, or [default]; arithmetic doesn't box on the way. */
     fun num(
         env: Env,
         default: Double,
@@ -128,6 +155,7 @@ class Ev internal constructor(
         if (fast != null) {
             val d = fast.of(env)
             if (!d.isNaN()) return d
+            if (slow != null) return slow(env).let { if (it is Num) it.v else it.num() ?: default }
         }
         val v = invoke(env)
         return if (v is Num) v.v else v.num() ?: default
@@ -138,22 +166,15 @@ class Ev internal constructor(
     }
 }
 
-/**
- * A compiled expression's numeric form; see [Ev.fast]. NaN in gives NaN out,
- * so "not a number" can't turn into one. Not a (Env) -> Double, which would
- * box its result.
- */
 internal fun interface Fast {
     fun of(env: Env): Double
 }
 
-/** A compiled handler; [params] are the names the event binds (x, y, dx, dy). */
 class Action(
     val params: List<String>,
     val run: (Env, List<Value>) -> Unit,
 )
 
-/** The widget tree after compilation. */
 sealed interface WNode {
     val pos: Int
 
@@ -173,7 +194,6 @@ sealed interface WNode {
         override val pos: Int,
     ) : WNode
 
-    /** Each element gets a frame of [item, index]. */
     class For(
         val list: Ev,
         val key: Ev?,
@@ -181,14 +201,12 @@ sealed interface WNode {
         override val pos: Int,
     ) : WNode
 
-    /** Local `let`s: one frame for [children], each slot evaluated on read. */
     class Lets(
         val values: List<Ev>,
         val children: List<WNode>,
         override val pos: Int,
     ) : WNode
 
-    /** A component instance: a frame of its parameters (evaluated in the caller) around its body. */
     class Use(
         val component: String,
         val args: List<Ev>,
@@ -197,7 +215,6 @@ sealed interface WNode {
         override val pos: Int,
     ) : WNode
 
-    /** A Canvas drawing call; [children] for transforms like rotate(...) { }. */
     class Draw(
         val op: String,
         val args: List<Ev>,
@@ -217,19 +234,18 @@ sealed interface Global {
         val every: Double,
         val json: Boolean,
         val timeout: Int,
-        /** cmd(...) status: {out, err, code, ok}, and failures aren't reported. */
         val status: Boolean = false,
-        /** http(url, headers): the request headers, a map. */
         val headers: Ev? = null,
-        /** cmd, stream or file that runs only while Linux is installed, and stays null until then. */
         val optional: Boolean = false,
+        val pin: Ev? = null,
     ) : Global
 
     class State(
         override val name: String,
         val init: Ev,
-        /** Saved across restarts. */
         val persist: Boolean = false,
+        /** `secret`: saved across restarts encrypted, apart from [persist]'s values; it only goes into requests. */
+        val secret: Boolean = false,
     ) : Global
 
     class Let(
@@ -237,70 +253,100 @@ sealed interface Global {
         val value: Ev,
     ) : Global
 
-    /** history(x, n) / prev(x): sampled each time a source updates. */
     class Sampled(
         override val name: String,
         val of: Ev,
         val keep: Int,
-        /** prev(x): the sample before the latest, instead of the list. */
         val prev: Boolean,
-        /** history(...) persist: saved across restarts. */
         val persist: Boolean = false,
     ) : Global
 
     class Asset(
         override val name: String,
         val bytes: ByteArray,
-    ) : Global
+    ) : Global {
+        val value = Str("asset:$name")
+    }
 }
 
-/**
- * Statements that run without a touch: `every` on an interval while the page
- * is live, `at` when the clock reaches a Unix time, `when` each time a
- * condition turns true, `on` each time a value changes (with `value` and `old`).
- */
+enum class TriggerKind(
+    val word: String,
+) {
+    EVERY("every"),
+    AT("at"),
+    WHEN("when"),
+    ON("on"),
+
+    FRAME("every frame"),
+    ;
+
+    companion object {
+        fun of(word: String) = entries.first { it.word == word }
+    }
+}
+
 class Trigger(
-    val kind: String,
-    /** The condition, time or value; for `every`, the interval in seconds. */
+    val kind: TriggerKind,
     val expr: Ev,
     val action: Action,
     val pos: Int,
+    val first: Boolean = false,
+    /**
+     * `on said.final` for a `source said = android.speech`: runs as a dictation ends, with what was heard, and may
+     * type it with typeText and pressKey, which other triggers can't (see WidgetInstance).
+     */
+    val dictation: Boolean = false,
+    val each: Int? = null,
 )
 
 class Program(
     val name: String,
     val meta: Map<String, Value>,
-    /** The owl language version it needs; see [Compiler.LEVEL]. */
     val level: Int,
-    val size: Pair<Int, Int>?,
-    val minSize: Pair<Int, Int>,
-    val page: Int,
-    val order: Int,
-    /** Tile padding in dp, and an optional tile background. */
-    val padding: Double,
-    val background: Ev?,
+    /** Only owl 27 or later: an older file stays left to right on every phone, as it was made. */
+    val rtl: Boolean = false,
+    val size: Pair<Int, Int>? = null,
+    val minSize: Pair<Int, Int> = 1 to 1,
+    val statusBar: Ev? = null,
+    val lock: Ev? = null,
+    val fps: Ev? = null,
+    val page: Int = 1,
+    val order: Int = 0,
+    val padding: Double = 12.0,
+    val background: Ev? = null,
     val globals: List<Global>,
-    val root: List<WNode>,
-    /** The screen { } block: a full-screen view over the same globals, opened with screen(). */
+    val root: List<WNode> = emptyList(),
     val screen: List<WNode>? = null,
     val screenTitle: Ev? = null,
-    val onTap: Action?,
+    val back: Ev? = null,
+    val onBack: Action? = null,
+    val edge: Boolean = false,
+    val onSubmit: Action? = null,
+    val onKey: Action? = null,
+    val enter: Ev? = null,
+    val opacity: Ev? = null,
+    val keyboard: Boolean = true,
+    val onTap: Action? = null,
     val triggers: List<Trigger>,
-    /** Shell commands this widget can run, known without running it; for reviewing shared widgets. */
     val commands: List<String>,
-    /** Declared dependencies: package manager -> package names, e.g. pacman -> [jq, curl]. */
+    /** Each `secret` state's servers, sorted: its sealed value is kept only while these stay the same. */
+    val secretHosts: Map<String, List<String>> = emptyMap(),
     val requires: Map<String, List<String>>,
-    /**
-     * Runs commands in the guest or declares packages, so it can't work without Linux.
-     * `optional` sources and terminal(...) or app(...) taps don't count: without Linux
-     * the sources wait and a tap offers to install it.
-     */
     val needsLinux: Boolean,
-    /** Programs the widget's fixed commands appear to run (a heuristic), to catch undeclared dependencies. */
     val programs: Set<String>,
-    /** Reads `time`, so it needs a frame clock while visible. */
     val animated: Boolean,
-    /** Has a Terminal node. */
     val terminal: Boolean = false,
+    val browser: Boolean = false,
+    val shaders: List<String?> = emptyList(),
     val nodeCount: Int,
-)
+    val kind: OwlKind = OwlKind.Widget,
+    val icon: String? = null,
+    val iconImage: ByteArray? = null,
+    val warnings: List<String> = emptyList(),
+) {
+    val iconKey: String? by lazy { icon ?: iconImage?.let { "image:" + it.contentHashCode() } }
+
+    val isFace get() = kind == OwlKind.Face
+
+    fun asset(name: String): ByteArray? = (globals.firstOrNull { it.name == name } as? Global.Asset)?.bytes
+}

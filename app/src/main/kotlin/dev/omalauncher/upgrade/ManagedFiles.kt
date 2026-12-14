@@ -1,11 +1,11 @@
 package dev.omalauncher.upgrade
 
+import android.content.Context
 import android.util.Log
+import dev.omalauncher.widgets.lang.sha256Hex
 import org.json.JSONObject
 import java.io.File
-import java.security.MessageDigest
 
-/** How a launcher-written file treats the copy on disk. */
 enum class Policy {
     /** Launcher plumbing (shims, scripts): always rewritten to the current version. */
     Owned,
@@ -18,7 +18,6 @@ enum class Policy {
     Seeded,
 }
 
-/** One file the launcher provides. */
 class Managed(
     val file: File,
     val policy: Policy,
@@ -32,6 +31,14 @@ class Managed(
             executable: Boolean = false,
             content: () -> String,
         ) = Managed(file, policy, executable) { content().toByteArray() }
+
+        fun asset(
+            context: Context,
+            path: String,
+            file: File,
+            policy: Policy,
+            executable: Boolean = false,
+        ) = Managed(file, policy, executable) { context.assets.open(path).use { it.readBytes() } }
     }
 }
 
@@ -58,9 +65,8 @@ class ManagedFiles(
             val write =
                 when (m.policy) {
                     Policy.Owned -> true
-                    // Missing but recorded: the user deleted it. Unrecorded but carrying the marker
-                    // launchers before the manifest wrote: ours, unless the user removed the marker.
-                    Policy.Seeded -> if (current == null) before == null else current == before || (before == null && isLegacyOurs(m.file))
+                    // Missing but recorded: the user deleted it.
+                    Policy.Seeded -> if (current == null) before == null else current == before
                 }
             if (!write) {
                 // Edited or deleted defaults keep what we last wrote on record, so they stay the user's, removal included.
@@ -69,7 +75,7 @@ class ManagedFiles(
             }
             try {
                 val bytes = m.content()
-                val sha = sha256(bytes)
+                val sha = sha256Hex(bytes)
                 if (current != sha) writeAtomically(m.file, bytes, m.executable)
                 next[key] = sha
             } catch (e: Exception) {
@@ -84,30 +90,23 @@ class ManagedFiles(
             val file = File(base, key)
             if (hash(file) == sha) file.delete()
         }
-        save(next)
+        if (next != recorded) save(next)
     }
 
     fun forgetAll() = manifest.delete()
 
-    private fun isLegacyOurs(file: File) = file.length() < 1 shl 20 && LEGACY_MARKER in file.readText()
-
     private fun load(): Map<String, String> {
-        val json = Versioned.read(manifest.takeIf { it.exists() }?.readText(), VERSION) as? JSONObject ?: return emptyMap()
+        val json = Versioned.readFile(manifest, VERSION) ?: return emptyMap()
         return json.keys().asSequence().associateWith { json.getString(it) }
     }
 
     private fun save(files: Map<String, String>) =
-        writeAtomically(manifest, Versioned.write(VERSION, JSONObject(files as Map<*, *>)).toByteArray(), executable = false)
+        Versioned.writeFile(manifest, VERSION, JSONObject(files as Map<*, *>))
 
     private companion object {
         const val VERSION = 1
 
-        /** What launchers before the manifest put in files they owned. */
-        const val LEGACY_MARKER = "omalauncher managed"
-
-        fun hash(file: File): String? = if (file.isFile) sha256(file.readBytes()) else null
-
-        fun sha256(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        fun hash(file: File): String? = if (file.isFile) sha256Hex(file.readBytes()) else null
     }
 }
 

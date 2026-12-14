@@ -1,12 +1,41 @@
 package dev.omalauncher.widgets.lang
 
-/**
- * Finds the programs a shell command runs, well enough to notice a widget
- * using `jq` without declaring it. A heuristic, not a shell parser: it skips
- * quoted text, heredoc bodies, variables, builtins and functions the script
- * defines, and looks at the first word of each command.
- */
 object ShellWords {
+    /**
+     * bash: inside quotes a value's own quotes close them and `$(...)` still runs; a line break ends a comment; a
+     * heredoc's body expands whatever it holds.
+     */
+    fun quotable(shape: String): Boolean {
+        if (Compiler.VALUE !in shape) return true
+        if ("<<" in shape) return false
+        var quote: Char? = null
+        var comment = false
+        var i = 0
+        while (i < shape.length) {
+            if (shape.startsWith(Compiler.VALUE, i)) {
+                if (quote != null || comment) return false
+                i += Compiler.VALUE.length
+                continue
+            }
+            val c = shape[i]
+            when {
+                comment -> if (c == '\n') comment = false
+                quote == '\'' -> if (c == '\'') quote = null
+                // bash: in " and `, and $'...', a backslash escapes the next character.
+                quote != null -> if (c == '\\') i++ else if (c == quote || quote == '$' && c == '\'') quote = null
+                c == '\\' -> i++
+                c == '$' && shape.getOrNull(i + 1) == '\'' -> {
+                    quote = '$'
+                    i++
+                }
+                c == '\'' || c == '"' || c == '`' -> quote = c
+                c == '#' && (i == 0 || shape[i - 1].isWhitespace() || shape[i - 1] in ";&|(") -> comment = true
+            }
+            i++
+        }
+        return true
+    }
+
     private val KEYWORDS =
         setOf(
             "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in",
@@ -21,7 +50,6 @@ object ShellWords {
             "ulimit", "getopts", "jobs", "fg", "bg", "disown", "builtin", "command", "exec", "caller", "compgen", "complete",
         )
 
-    /** Words that run the next word: `timeout 5 curl`, `exec jq`, `env X=1 foo`. */
     private val WRAPPERS = setOf("exec", "command", "builtin", "time", "nice", "nohup", "sudo", "env", "timeout", "xargs", "stdbuf")
 
     private val NAME = Regex("[A-Za-z_][A-Za-z0-9_.+-]*")
@@ -53,10 +81,6 @@ object ShellWords {
         return out.toString()
     }
 
-    /**
-     * Splits into simple commands at ; & | newlines and brackets, dropping
-     * single-quoted text and comments. `$(...)` and backticks start commands of their own.
-     */
     private fun segments(s: String): List<String> {
         val out = ArrayList<String>()
         val cur = StringBuilder()
@@ -66,7 +90,7 @@ object ShellWords {
         }
         var i = 0
         var inDouble = false
-        // Quote state outside each open $( ... ): "a $(b "c") d" has quotes of its own inside.
+        // bash: "a $(b "c") d" has quotes of its own inside the $( ... ).
         val outer = ArrayDeque<Boolean>()
         while (i < s.length) {
             val c = s[i]
@@ -91,7 +115,7 @@ object ShellWords {
                     cut()
                     continue
                 }
-                // $(( arithmetic )) is a value, not a command: skip to its closing ))
+                // bash: $(( arithmetic )) is a value, not a command.
                 c == '$' && s.startsWith("((", i + 1) -> {
                     var depth = 0
                     i++
@@ -115,7 +139,6 @@ object ShellWords {
                     inDouble = outer.removeLast()
                 }
                 c == '`' -> cut()
-                // Inside double quotes only $(...) matters; everything else is text.
                 inDouble -> {}
                 c in ";&|\n(){}" -> cut()
                 else -> cur.append(c)
@@ -133,13 +156,13 @@ object ShellWords {
         while (i < words.size) {
             val w = words[i].let { if (it.startsWith("/")) it.substringAfterLast('/') else it }
             when {
-                w == "_" -> return null // quoted text in command position: can't tell
-                w.contains('=') && !w.startsWith("=") -> {} // FOO=bar prefix
+                w.isEmpty() -> return null
+                w == "_" -> return null
+                w.contains('=') && !w.startsWith("=") -> {}
                 w.startsWith(">") || w.startsWith("<") || w.first().isDigit() && (w.contains('>') || w.contains('<')) -> {}
-                // `for x in a b c`, `case $x in`: a header, not a command.
                 w == "for" || w == "select" || w == "case" -> return null
                 w in KEYWORDS -> {}
-                afterWrapper && (w.startsWith("-") || w.first().isDigit()) -> {} // timeout 5, nice -n 10
+                afterWrapper && (w.startsWith("-") || w.first().isDigit()) -> {}
                 w in WRAPPERS -> afterWrapper = true
                 w.startsWith("$") -> return null
                 else -> return w

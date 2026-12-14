@@ -1,19 +1,21 @@
 package dev.omalauncher.widgets.lang
 
-/** Minimal JSON reader straight into [Value]s; commands that print JSON are parsed once, here. */
 object Json {
     fun parse(text: String): Value = Reader(text).run { value().also { skip(); if (i < s.length) fail("trailing text") } }
 
-    /** JSON if it parses, otherwise the text itself. */
     fun parseOrText(text: String): Value = runCatching { parse(text.trim()) }.getOrElse { Str(text) }
 
-    /** JSON text for [v], or null if it holds something JSON can't (colors, gradients, functions). */
-    fun write(v: Value): String? = StringBuilder().takeIf { write(v, it) }?.toString()
+    fun write(
+        v: Value,
+        limit: Int = Int.MAX_VALUE,
+    ): String? = StringBuilder().takeIf { write(v, it, limit) }?.toString()
 
     private fun write(
         v: Value,
         out: StringBuilder,
+        limit: Int,
     ): Boolean {
+        if (out.length > limit) throw WidgetError("JSON over ${limit shr 20}M characters")
         when (v) {
             Null -> out.append("null")
             is Bool -> out.append(v.v)
@@ -23,7 +25,7 @@ object Json {
                 out.append('[')
                 v.items.forEachIndexed { i, x ->
                     if (i > 0) out.append(',')
-                    if (!write(x, out)) return false
+                    if (!write(x, out, limit)) return false
                 }
                 out.append(']')
             }
@@ -33,7 +35,7 @@ object Json {
                     if (i > 0) out.append(',')
                     quote(k, out)
                     out.append(':')
-                    if (!write(x, out)) return false
+                    if (!write(x, out, limit)) return false
                 }
                 out.append('}')
             }
@@ -148,7 +150,7 @@ object Json {
         }
 
         fun string(): String {
-            i++ // opening quote
+            i++
             val out = StringBuilder()
             while (true) {
                 if (i >= s.length) fail("unterminated string")
